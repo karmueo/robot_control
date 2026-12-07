@@ -1,0 +1,401 @@
+"""隔离 ROS 域并注入模拟串口传输，验证话题闭环、失联恢复与运行时调速。"""
+
+import math
+import os
+from pathlib import Path
+import pty
+import threading
+import time
+
+import pytest
+import rclpy
+from rcl_interfaces.msg import Parameter, ParameterType, ParameterValue
+from rcl_interfaces.srv import GetParameters, SetParameters
+from rclpy.executors import ExternalShutdownException
+from rclpy.node import Node
+from std_msgs.msg import Float32
+
+from unitree_gripper.control import ratio_to_rad
+import unitree_gripper.gripper_node as gripper_node
+from unitree_gripper.serial_session import SerialGripperSession
+
+
+class SimMotor:
+    """模拟单个 M4010 电机。"""
+
+    def __init__(self, motor_id: int, output_q: float, gear_ratio: float = 25.0):
+        self.motor_id = motor_id
+        self.gear_ratio = gear_ratio
+        self.rotor_q = output_q * gear_ratio
+        self.mode = 0
+        self.merror = 0
+        self.online = True
+        self.brake_fail = False
+
+
+class SimBusTransport:
+    """可注入到 SerialGripperSession 的模拟串口总线。"""
+
+    def __init__(self, port_name: str, motors: dict[int, SimMotor], gear_ratio: float = 25.0):
+        self.port_name = port_name
+        self.motors = motors
+        self.gear_ratio = gear_ratio
+        self.brake_mode = 0
+        self.foc_mode = 1
+        self.records = []
+        self.closed = False
+        self._lock = threading.Lock()
+
+    def exchange(self, motor_id, mode, rotor_q, rotor_dq, rotor_tau, rotor_kp, rotor_kd, timeout):
+        with self._lock:
+            self.records.append((motor_id, mode, rotor_q, rotor_kp, rotor_kd))
+            motor = self.motors.get(motor_id)
+            if motor is None or not motor.online:
+                return (False, 0, 0, 0.0, 0.0, 0.0, 0)
+            if motor.brake_fail and mode == self.brake_mode:
+                return (False, motor_id, motor.mode, motor.rotor_q, 0.0, 0.0, 0)
+            if mode == self.brake_mode:
+                motor.mode = self.brake_mode
+            elif mode == self.foc_mode:
+                motor.mode = self.foc_mode
+                if rotor_kp > 0.0:
+                    # 模拟电机紧密跟踪下发目标
+                    motor.rotor_q = rotor_q
+            return (True, motor_id, motor.mode, float(motor.rotor_q), 0.0, 0.0, int(motor.merror))
+
+    def close(self):
+        self.closed = True
+
+
+def _create_pty():
+    master_fd, slave_fd = pty.openpty()
+    return master_fd, slave_fd, os.ttyname(slave_fd)
+
+
+def _close_pty(master_fd, slave_fd):
+    for fd in (slave_fd, master_fd):
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def _spin_until(nodes, predicate, timeout_s=2.0):
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        for node in nodes:
+            rclpy.spin_once(node, timeout_sec=0.01)
+        if predicate():
+            return True
+    return predicate()
+
+
+def _set_speed_param(caller_node: Node, target_nodes, speed_value):
+    client = caller_node.create_client(SetParameters, "/dex1_gripper_node/set_parameters")
+    assert client.wait_for_service(timeout_sec=2.0)
+    param = Parameter(name="max_speed_rad_s")
+    if isinstance(speed_value, int) and not isinstance(speed_value, bool):
+        param.value = ParameterValue(
+            type=ParameterType.PARAMETER_INTEGER, integer_value=speed_value
+        )
+    else:
+        param.value = ParameterValue(
+            type=ParameterType.PARAMETER_DOUBLE, double_value=float(speed_value)
+        )
+    req = SetParameters.Request(parameters=[param])
+    future = client.call_async(req)
+    assert _spin_until(target_nodes, future.done, timeout_s=2.0)
+    return future.result().results[0]
+
+
+def _get_speed_param(caller_node: Node, target_nodes):
+    client = caller_node.create_client(GetParameters, "/dex1_gripper_node/get_parameters")
+    assert client.wait_for_service(timeout_sec=2.0)
+    future = client.call_async(GetParameters.Request(names=["max_speed_rad_s"]))
+    assert _spin_until(target_nodes, future.done, timeout_s=2.0)
+    return future.result().values[0].double_value
+
+
+def test_dual_side_topics_disconnect_recovery_and_resync(tmp_path):
+    """验证首条命令前静止、实测起始、双侧平均、单侧/全部失联停发及恢复重新同步。"""
+    m_fd, s_fd, pty_path = _create_pty()
+    left_q = ratio_to_rad(0.2, 0.02, 5.0)
+    right_q = ratio_to_rad(0.6, 0.02, 5.0)
+    left_motor = SimMotor(1, left_q)
+    right_motor = SimMotor(0, right_q)
+    transport = SimBusTransport(pty_path, {0: right_motor, 1: left_motor})
+
+    def session_factory(**kwargs):
+        return SerialGripperSession(
+            serial_ports=[pty_path],
+            kp=kwargs["kp"],
+            kd=kwargs["kd"],
+            feedback_timeout_s=0.12,
+            period_s=0.002,
+            proc_root=tmp_path / "proc",
+            transport_factory=lambda _p: transport,
+            wake_sleep_us=0,
+        )
+
+    rclpy.init(domain_id=214)
+    bridge = None
+    probe = None
+    try:
+        bridge = gripper_node.Dex1GripperNode(session_factory=session_factory)
+        probe = Node("gripper_test_probe")
+        states = []
+        probe.create_subscription(
+            Float32, "/motion_control/gripper_state", lambda msg: states.append(msg.data), 10
+        )
+        cmd_pub = probe.create_publisher(Float32, "/motion_control/gripper_command", 10)
+
+        # 首条命令前：发布双侧平均开度 0.4，不发送任何 FOC 运动命令
+        assert _spin_until([bridge, probe], lambda: len(states) >= 2)
+        assert states[-1] == pytest.approx(0.4, abs=1e-3)
+        assert not [r for r in transport.records if r[1] == 1 and r[3] > 0.0]
+
+        # 发送开度 0.8：指令从各自实测位置开始（left=left_q, right=right_q）
+        cmd_pub.publish(Float32(data=0.8))
+        assert _spin_until(
+            [bridge, probe],
+            lambda: any(r[0] == 1 and r[1] == 1 and r[3] > 0.0 for r in transport.records),
+        )
+        first_left_foc = next(
+            r for r in transport.records if r[0] == 1 and r[1] == 1 and r[3] > 0.0
+        )
+        assert first_left_foc[2] == pytest.approx(left_q * 25.0, abs=1e-3)
+
+        # 非法开度被忽略，保持 target_ratio=0.8
+        cmd_pub.publish(Float32(data=float("nan")))
+        for _ in range(5):
+            rclpy.spin_once(bridge, timeout_sec=0.01)
+        assert bridge._controller.target_ratio == pytest.approx(0.8)
+
+        # 右侧超时后只保留左侧反馈，且右侧不再收到新目标
+        right_motor.online = False
+        assert _spin_until(
+            [bridge, probe],
+            lambda: "right" not in bridge._controller.last_feedback
+            or not bridge._controller._fresh("right", bridge._monotonic_clock()),
+            timeout_s=1.0,
+        )
+        right_foc_mark = len(transport.records)
+        states.clear()
+        assert _spin_until(
+            [bridge, probe],
+            lambda: len(states) >= 1
+            and abs(states[-1] - ((left_motor.rotor_q / 25.0 - 0.02) / (5.0 - 0.02))) < 0.05,
+            timeout_s=1.0,
+        )
+        assert not [r for r in transport.records[right_foc_mark:] if r[0] == 0 and r[1] == 1]
+
+        # 全部失联后停止发布状态
+        left_motor.online = False
+        assert _spin_until(
+            [bridge, probe],
+            lambda: bridge._controller.current_ratio(bridge._monotonic_clock()) is None,
+            timeout_s=1.0,
+        )
+        states.clear()
+        for _ in range(8):
+            rclpy.spin_once(bridge, timeout_sec=0.015)
+            rclpy.spin_once(probe, timeout_sec=0.015)
+        assert not states
+
+        # 左侧在新的实测位置 0.5 恢复上线 -> 重新同步 cmd_q=new_pos 并继续发布
+        new_left_q = ratio_to_rad(0.5, 0.02, 5.0)
+        left_motor.rotor_q = new_left_q * 25.0
+        left_motor.online = True
+        assert _spin_until([bridge, probe], lambda: len(states) >= 1, timeout_s=1.0)
+        assert states[-1] == pytest.approx(0.5, abs=0.05)
+        assert bridge._controller.cmd_q["left"] == pytest.approx(new_left_q, abs=0.2)
+    finally:
+        if probe is not None:
+            probe.destroy_node()
+        if bridge is not None:
+            bridge.destroy_node()
+        rclpy.shutdown()
+        _close_pty(m_fd, s_fd)
+
+
+def test_runtime_speed_parameter_and_startup_validation(tmp_path):
+    """验证默认值 6.0、运动中 6.0->1.0、首条目标前调速、上界 27.0 及非法启动/运行更新拦截。"""
+    m_fd, s_fd, pty_path = _create_pty()
+    motor = SimMotor(1, output_q=1.0)
+    transport = SimBusTransport(pty_path, {1: motor})
+
+    def session_factory(**kwargs):
+        return SerialGripperSession(
+            serial_ports=[pty_path],
+            kp=kwargs["kp"],
+            kd=kwargs["kd"],
+            feedback_timeout_s=0.5,
+            period_s=0.002,
+            proc_root=tmp_path / "proc",
+            transport_factory=lambda _p: transport,
+            wake_sleep_us=0,
+        )
+
+    rclpy.init(domain_id=215)
+    try:
+        # 1. 非法启动值应在打开串口前报错
+        for bad_speed in (0.0, -1.0, 27.5, math.nan, math.inf):
+            opened = []
+
+            def fail_if_called(**_kw):
+                opened.append(True)
+                return session_factory(**_kw)
+
+            bridge_bad = None
+            try:
+                rclpy.try_shutdown()
+                rclpy.init(
+                    args=["--ros-args", "-p", f"max_speed_rad_s:={bad_speed}"],
+                    domain_id=215,
+                )
+                with pytest.raises(ValueError):
+                    bridge_bad = gripper_node.Dex1GripperNode(session_factory=fail_if_called)
+                assert not opened
+            finally:
+                if bridge_bad is not None:
+                    bridge_bad.destroy_node()
+
+        rclpy.try_shutdown()
+        rclpy.init(domain_id=215)
+
+        bridge = gripper_node.Dex1GripperNode(session_factory=session_factory)
+        caller = Node("speed_param_client")
+        try:
+            # 默认值为 6.0 rad/s
+            assert _get_speed_param(caller, [bridge, caller]) == pytest.approx(6.0)
+
+            # 首次目标前只调速：成功更新，但夹爪保持静止（无 FOC 运动帧）
+            res_pre = _set_speed_param(caller, [bridge, caller], 2.0)
+            assert res_pre.successful
+            assert bridge._controller.max_speed_rad_s == pytest.approx(2.0)
+            assert bridge._controller.target_ratio is None
+            for _ in range(5):
+                rclpy.spin_once(bridge, timeout_sec=0.02)
+            assert not [r for r in transport.records if r[1] == 1 and r[3] > 0.0]
+
+            # 恢复 6.0 后发出开度目标 1.0，在运动过程中降速 6.0 -> 1.0
+            assert _set_speed_param(caller, [bridge, caller], 6.0).successful
+            cmd_pub = caller.create_publisher(Float32, "/motion_control/gripper_command", 10)
+            cmd_pub.publish(Float32(data=1.0))
+            assert _spin_until(
+                [bridge, caller],
+                lambda: bridge._controller.target_ratio == pytest.approx(1.0)
+                and "left" in bridge._controller.cmd_q
+                and bridge._controller.cmd_q["left"] > 1.01,
+            )
+
+            res_slow = _set_speed_param(caller, [bridge, caller], 1.0)
+            assert res_slow.successful
+            assert bridge._controller.target_ratio == pytest.approx(1.0)
+            prev_cmd = bridge._controller.cmd_q["left"]
+            # 在 20 ms 周期下，下一周期步长最多为 1.0 * 0.02 = 0.02 rad
+            bridge._last_tick = bridge._monotonic_clock() - 0.02
+            bridge._control_loop()
+            next_cmd = bridge._controller.cmd_q["left"]
+            assert 0.0 < next_cmd - prev_cmd <= 0.02 + 1e-6
+
+            # 上界 27.0 合法
+            assert _set_speed_param(caller, [bridge, caller], 27.0).successful
+            assert _get_speed_param(caller, [bridge, caller]) == pytest.approx(27.0)
+
+            # 非法运行时更新被拒绝，且保留上一有效速度和开度目标
+            for bad in (0.0, -2.0, 27.1, math.nan, math.inf):
+                res_bad = _set_speed_param(caller, [bridge, caller], bad)
+                assert not res_bad.successful
+                assert bridge._controller.max_speed_rad_s == pytest.approx(27.0)
+                assert bridge._controller.target_ratio == pytest.approx(1.0)
+        finally:
+            caller.destroy_node()
+            bridge.destroy_node()
+    finally:
+        rclpy.try_shutdown()
+        _close_pty(m_fd, s_fd)
+
+
+def test_deprecated_network_interface_parameter_warns_and_runs(tmp_path):
+    """传入已弃用的不存在网卡参数时，节点仍可按串口会话启动。"""
+    m_fd, s_fd, pty_path = _create_pty()
+    motor = SimMotor(1, output_q=0.5)
+    transport = SimBusTransport(pty_path, {1: motor})
+
+    def session_factory(**kwargs):
+        return SerialGripperSession(
+            serial_ports=[pty_path],
+            kp=kwargs["kp"],
+            kd=kwargs["kd"],
+            proc_root=tmp_path / "proc",
+            transport_factory=lambda _p: transport,
+            wake_sleep_us=0,
+        )
+
+    rclpy.init(args=["--ros-args", "-p", "network_interface:=nonexistent_nic0"], domain_id=216)
+    bridge = None
+    try:
+        bridge = gripper_node.Dex1GripperNode(session_factory=session_factory)
+        assert bridge._session.online_sides == ("left",)
+    finally:
+        if bridge is not None:
+            bridge.destroy_node()
+        rclpy.try_shutdown()
+        _close_pty(m_fd, s_fd)
+
+
+@pytest.mark.parametrize("explicit_port", [False, True], ids=["auto", "explicit"])
+def test_yaml_serial_ports_reach_session(tmp_path, explicit_port):
+    """默认配置和指定串口的 YAML 均能启动并将端口列表传入会话。"""
+    m_fd, s_fd, pty_path = _create_pty()
+    motor = SimMotor(1, output_q=0.5)
+    transport = SimBusTransport(pty_path, {1: motor})
+    yaml_path = Path(__file__).resolve().parents[1] / "config" / "gripper.yaml"
+    expected_ports = [pty_path] if explicit_port else []
+    if explicit_port:
+        yaml_path = tmp_path / "gripper.yaml"
+        yaml_path.write_text(
+            f"dex1_gripper_node:\n  ros__parameters:\n    serial_ports: [{pty_path}]\n"
+        )
+    captured = {}
+
+    def session_factory(**kwargs):
+        captured["serial_ports"] = kwargs["serial_ports"]
+        return SerialGripperSession(
+            serial_ports=[pty_path],
+            kp=kwargs["kp"],
+            kd=kwargs["kd"],
+            proc_root=tmp_path / "proc",
+            transport_factory=lambda _p: transport,
+            wake_sleep_us=0,
+        )
+
+    rclpy.init(args=["--ros-args", "--params-file", str(yaml_path)], domain_id=217)
+    bridge = None
+    try:
+        bridge = gripper_node.Dex1GripperNode(session_factory=session_factory)
+        assert captured["serial_ports"] == expected_ports
+    finally:
+        if bridge is not None:
+            bridge.destroy_node()
+        rclpy.try_shutdown()
+        _close_pty(m_fd, s_fd)
+
+
+def test_main_cleans_up_after_external_ros_shutdown(monkeypatch):
+    """launch 终止节点时，ROS 已关闭也能无异常清理资源。"""
+    destroyed = []
+
+    class FakeNode:
+        def destroy_node(self):
+            destroyed.append(True)
+
+    def interrupt_spin(_node):
+        rclpy.shutdown()
+        raise ExternalShutdownException()
+
+    monkeypatch.setattr(gripper_node, "Dex1GripperNode", FakeNode)
+    monkeypatch.setattr(gripper_node.rclpy, "spin", interrupt_spin)
+    gripper_node.main()
+    assert destroyed == [True]

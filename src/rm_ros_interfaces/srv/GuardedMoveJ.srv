@@ -1,0 +1,23 @@
+# 世界系下整臂允许运行的盒子，盒外禁止。边界已向内取整，单位 m。
+# 姿态为 ^base T_World (xyz m, RPY rad)。
+float64[3] minimum
+float64[3] maximum
+float64[6] base_from_world
+float64[3] install_deg
+string tool_name
+# 法兰系包络球，每组 x,y,z,r，单位 m，最多五组。
+float64[] spheres
+float64[7] start_rad
+float64[7] target_rad
+uint8 speed
+# 驱动等待本次运动完成的最长时间，秒。
+float64 timeout_seconds
+builtin_interfaces/Time issued
+# 首次请求为空，后续请求回送驱动连接标识，防止断线后沿用验证。
+string connection_id
+---
+bool success
+# 已尝试提交运动，驱动无法确认运动结束或停止。采集端必须锁定并请求停止。
+bool motion_state_unknown
+string reason
+string connection_id
