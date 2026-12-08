@@ -4,9 +4,10 @@ from pathlib import Path
 
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription
+from launch.actions import DeclareLaunchArgument, GroupAction, IncludeLaunchDescription
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration
+from launch_ros.actions import SetParameter
 
 
 def generate_launch_description():
@@ -20,9 +21,12 @@ def generate_launch_description():
             gripper_share / "config/gripper.yaml"), description="Dex1-1 串口与控制参数 YAML 文件"),
         DeclareLaunchArgument("gripper_network_interface", default_value="",
                               description="已弃用：保留用于兼容旧启动命令，不参与串口选择"),
-        IncludeLaunchDescription(PythonLaunchDescriptionSource(
-            str(driver_share / "launch/rm_75_driver.launch.py")),
-            launch_arguments={"arm_config": LaunchConfiguration("arm_config")}.items()),
+        GroupAction([
+            SetParameter(name="enable_robot_control_services", value=True),
+            IncludeLaunchDescription(PythonLaunchDescriptionSource(
+                str(driver_share / "launch/rm_75_driver.launch.py")),
+                launch_arguments={"arm_config": LaunchConfiguration("arm_config")}.items()),
+        ]),
         IncludeLaunchDescription(PythonLaunchDescriptionSource(
             str(gripper_share / "launch/gripper.launch.py")),
             launch_arguments={

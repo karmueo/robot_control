@@ -481,6 +481,64 @@ void RmArm::Arm_MoveJ_P_Callback(rm_ros_interfaces::msg::Movejp::SharedPtr msg)
     }
 }
 
+int RmArm::stop_motion()
+{
+    return guarded_dispatch.stop(now().nanoseconds(), [&] {
+        return Rm_Api.rm_set_arm_stop(robot_handle);
+    });
+}
+
+void RmArm::set_initial_pose(Trigger::Request::SharedPtr, Trigger::Response::SharedPtr res)
+{
+    float joints[7]{};
+    int rc = Rm_Api.rm_get_joint_degree(robot_handle, joints);
+    if (rc != 0) {
+        res->message = "Could not read current joints, SDK " + std::to_string(rc);
+        return;
+    }
+    for (int axis = 0; axis < arm_dof_g; ++axis) {
+        if (!std::isfinite(joints[axis])) {
+            res->message = "Invalid current joint angle";
+            return;
+        }
+    }
+    rc = Rm_Api.rm_set_init_pose(robot_handle, joints);
+    res->success = rc == 0;
+    res->message = res->success ? "Initial pose saved" : "Could not save initial pose, SDK " + std::to_string(rc);
+}
+
+void RmArm::return_home(Trigger::Request::SharedPtr, Trigger::Response::SharedPtr res)
+{
+    try {
+        const auto ticket = guarded_dispatch.ticket(now().nanoseconds());
+        float target[7]{};
+        const int rc = Rm_Api.rm_get_init_pose(robot_handle, target);
+        if (rc != 0) {
+            res->message = "Could not read initial pose, SDK " + std::to_string(rc);
+            return;
+        }
+        for (int axis = 0; axis < arm_dof_g; ++axis)
+            rm_driver::require_guard(std::isfinite(target[axis]), "Invalid initial joint angle");
+        auto confirm = [&] {
+            float actual[7]{};
+            rm_driver::require_guard(!Rm_Api.rm_get_joint_degree(robot_handle, actual), "Joint readback failed");
+            for (int axis = 0; axis < arm_dof_g; ++axis) {
+                if (!rm_driver::near(actual[axis], target[axis], 0.1)) return false;
+            }
+            return true;
+        };
+        const auto outcome = guarded_dispatch.execute(
+            ticket, robot_handle->id, 120s, [] {},
+            [&] { return Rm_Api.rm_movej(robot_handle, target, 20, 0, 0, 0); },
+            confirm, [&] { return Rm_Api.rm_set_arm_stop(robot_handle); },
+            [] { return rclcpp::ok(); });
+        res->success = outcome.success;
+        res->message = res->success ? "Initial pose reached" : outcome.reason;
+    } catch (const std::exception &error) {
+        res->message = error.what();
+    }
+}
+
 void RmArm::Arm_Move_Stop_Callback(const std_msgs::msg::Empty::SharedPtr msg)
 {
     copy = msg;
@@ -491,9 +549,7 @@ void RmArm::Arm_Move_Stop_Callback(const std_msgs::msg::Empty::SharedPtr msg)
 
     // block = msg->data;
     // res = Rm_Api.Service_Move_Stop_Cmd(m_sockhand, block);
-    res = guarded_dispatch.stop(now().nanoseconds(), [&] {
-        return Rm_Api.rm_set_arm_stop(robot_handle);
-    });
+    res = stop_motion();
     move_stop_data.data = res;
     // stop_flag = true;
     if(move_stop_data.data == 0)
@@ -3974,6 +4030,20 @@ RmArm::RmArm():
     guarded_service_ = create_service<GuardedMove>("rm_driver/guarded_movej_inside",
         std::bind(&RmArm::guarded_move, this, std::placeholders::_1, std::placeholders::_2),
         rmw_qos_profile_services_default, callback_group_sub4_);
+    if (declare_parameter<bool>("enable_robot_control_services", false)) {
+        emergency_stop_service_ = create_service<Trigger>("/robot_control/emergency_stop",
+            [this](Trigger::Request::SharedPtr, Trigger::Response::SharedPtr res) {
+                const int rc = stop_motion();
+                res->success = rc == 0;
+                res->message = res->success ? "Trajectory stopped" : "Stop failed, SDK " + std::to_string(rc);
+            });
+        return_home_service_ = create_service<Trigger>("/robot_control/return_home",
+            std::bind(&RmArm::return_home, this, std::placeholders::_1, std::placeholders::_2),
+            rmw_qos_profile_services_default, callback_group_sub4_);
+        set_initial_pose_service_ = create_service<Trigger>("/robot_control/set_initial_pose",
+            std::bind(&RmArm::set_initial_pose, this, std::placeholders::_1, std::placeholders::_2),
+            rmw_qos_profile_services_default, callback_group_sub4_);
+    }
     MoveJ_Cmd_Result = this->create_publisher<std_msgs::msg::Bool>("rm_driver/movej_result", rclcpp::ParametersQoS());
     MoveJ_Cmd = this->create_subscription<rm_ros_interfaces::msg::Movej>("rm_driver/movej_cmd",rclcpp::ParametersQoS(),
         std::bind(&RmArm::Arm_MoveJ_Callback,this,std::placeholders::_1),

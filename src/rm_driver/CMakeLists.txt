@@ -21,6 +21,7 @@ find_package(rclcpp REQUIRED)
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(JSONCPP REQUIRED IMPORTED_TARGET jsoncpp)
 find_package(Boost REQUIRED)
+find_package(std_srvs REQUIRED)
 find_package(std_msgs REQUIRED)
 find_package(sensor_msgs REQUIRED)
 find_package(geometry_msgs REQUIRED)
@@ -78,7 +79,7 @@ set_target_properties(rm_driver PROPERTIES
   INSTALL_RPATH "$ORIGIN/.."
 )
 
-ament_target_dependencies(rm_driver rclcpp std_msgs sensor_msgs rm_ros_interfaces)
+ament_target_dependencies(rm_driver rclcpp std_srvs std_msgs sensor_msgs rm_ros_interfaces)
 
 install(TARGETS  rm_driver  DESTINATION lib/${PROJECT_NAME})
 install(FILES ${RM_API_LIBRARY} DESTINATION lib)

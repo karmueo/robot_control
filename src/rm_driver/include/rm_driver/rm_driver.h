@@ -35,6 +35,7 @@
 #include <sys/select.h>         //使用fd_set结构体时使用。
 #include <fcntl.h>  
 
+#include "std_srvs/srv/trigger.hpp"
 #include "rm_ros_interfaces/srv/guarded_move_j.hpp"
 
 #include "rm_service.h"
@@ -298,6 +299,11 @@ public:
     
 /***************************************************************end******************************************************/
 private:
+    using Trigger = std_srvs::srv::Trigger;
+    int stop_motion();
+    void return_home(Trigger::Request::SharedPtr, Trigger::Response::SharedPtr response);
+    void set_initial_pose(Trigger::Request::SharedPtr, Trigger::Response::SharedPtr response);
+    rclcpp::Service<Trigger>::SharedPtr emergency_stop_service_, return_home_service_, set_initial_pose_service_;
     using GuardedMove = rm_ros_interfaces::srv::GuardedMoveJ;
     void guarded_move(GuardedMove::Request::SharedPtr request, GuardedMove::Response::SharedPtr response);
     rclcpp::Service<GuardedMove>::SharedPtr guarded_service_;

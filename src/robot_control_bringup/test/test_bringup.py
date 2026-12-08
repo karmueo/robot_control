@@ -109,6 +109,9 @@ def test_hardware_launch_forwards_default_and_explicit_gripper_config(monkeypatc
             arm_config=str(arm_cfg),
         )
         by_exe_default = {Path(cmd[0]).name: cmd for cmd in cmds_default}
+        flag = "enable_robot_control_services:=true"
+        assert flag in [arg.lower() for arg in by_exe_default["rm_driver"]]
+        assert flag not in [arg.lower() for arg in by_exe_default["gripper_node"]]
         assert set(by_exe_default) == {"rm_driver", "gripper_node"}
         assert by_exe_default["rm_driver"][
             by_exe_default["rm_driver"].index("--params-file") + 1
