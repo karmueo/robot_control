@@ -14,11 +14,12 @@ from launch_ros.actions import SetParameter
 
 
 def _include_usb_camera(_context):
-    """在开启相机时加载相机包的启动文件和默认配置。"""
+    """在开启相机时启动相机包，并转发指定的配置文件。"""
     camera_share = Path(get_package_share_directory("usb_camera"))
-    return [IncludeLaunchDescription(PythonLaunchDescriptionSource(
-        str(camera_share / "launch/usb_camera.launch.py"),
-    ))]
+    return [IncludeLaunchDescription(
+        PythonLaunchDescriptionSource(str(camera_share / "launch/usb_camera.launch.py")),
+        launch_arguments={"config": LaunchConfiguration("camera_config")}.items(),
+    )]
 
 
 def generate_launch_description():
@@ -34,6 +35,8 @@ def generate_launch_description():
                               description="已弃用：保留用于兼容旧启动命令，不参与串口选择"),
         DeclareLaunchArgument("enable_usb_camera", default_value="false", choices=["true", "false"],
                               description="开启末端 USB 相机"),
+        DeclareLaunchArgument("camera_config", default_value="src/usb_camera/config/usb_camera.yaml",
+                              description="末端 USB 相机参数 YAML 文件"),
         GroupAction([
             SetParameter(name="enable_robot_control_services", value=True),
             SetEnvironmentVariable("RM_DRIVER_ENABLE_ELECTRONIC_FENCE_ON_STARTUP", "true"),

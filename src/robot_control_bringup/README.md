@@ -62,6 +62,8 @@ ros2 launch \
   enable_usb_camera:=true
 ```
 
+组合启动默认从工作区根目录读取 `src/usb_camera/config/usb_camera.yaml`。使用其他配置时，在上面的命令末尾加入 `camera_config:=/path/to/camera.yaml`，并把路径换成实际文件。[USB 相机 README 表 3 `usb_camera.yaml` 配置参数](../usb_camera/README.md#12-配置相机)
+
 **表 4　组合启动命令与参数**
 
 | 支持的参数／配置项 | 参数作用 | 输入/输出 | 默认值/支持的值 |
@@ -72,6 +74,7 @@ ros2 launch \
 | `gripper_config_file` | 指定夹爪 ROS 参数文件 | 输入 YAML 文件 | 默认使用已安装的 `unitree_gripper/config/gripper.yaml` |
 | `gripper_network_interface` | 兼容旧版网卡参数，已弃用 | 输入字符串 | 默认空字符串；传入非空值会提示迁移，串口仍由 `serial_ports` 决定 |
 | `enable_usb_camera` | 同时启动末端 USB 相机 | `true` 或 `false` | 默认 `false` |
+| `camera_config` | 指定末端 USB 相机参数文件，开启相机时读取 | 输入 YAML 文件 | 默认 `src/usb_camera/config/usb_camera.yaml`，相对路径以启动命令的当前目录为准。 |
 
 各设备的日志显示在当前终端。按 `Ctrl+C` 可停止整组。任一已启动的设备进程退出时，组合启动也会结束。[机械臂启动文件](../rm_driver/launch/rm_75_driver.launch.py) · [夹爪启动文件](../unitree_gripper/launch/gripper.launch.py)
 

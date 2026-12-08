@@ -13,6 +13,7 @@ from launch.utilities import perform_substitutions, visit_all_entities_and_colle
 
 
 LAUNCH_FILE = Path(__file__).resolve().parents[1] / "launch/rm75_dex1.launch.py"
+WORKSPACE_ROOT = LAUNCH_FILE.parents[3]
 
 
 def first_device_command(monkeypatch, config):
@@ -148,10 +149,24 @@ def test_hardware_launch_forwards_default_and_explicit_gripper_config(monkeypatc
         os.close(m_fd)
 
 
-@pytest.mark.parametrize("enable_camera", ["false", "true"])
-def test_hardware_launch_selects_usb_camera(monkeypatch, tmp_path, enable_camera):
-    """开启后仅启动一个相机节点，并加载相机包内的默认参数。"""
+@pytest.mark.parametrize(("enable_camera", "explicit_config"), [
+    ("false", True),
+    ("true", False),
+    ("true", True),
+])
+def test_hardware_launch_selects_usb_camera(monkeypatch, tmp_path, enable_camera, explicit_config):
+    """验证相机配置转发和机械臂启动时的围栏使能。"""
+    monkeypatch.chdir(WORKSPACE_ROOT)
     monkeypatch.delenv("RM_DRIVER_ENABLE_ELECTRONIC_FENCE_ON_STARTUP", raising=False)
+    camera_config = Path("src/usb_camera/config/usb_camera.yaml")
+    launch_configs = {"enable_usb_camera": enable_camera}
+    if explicit_config:
+        explicit_path = tmp_path / "现场 相机.yaml"
+        if enable_camera == "true":
+            explicit_path.write_bytes(camera_config.read_bytes())
+        launch_configs["camera_config"] = str(explicit_path)
+        camera_config = explicit_path
+
     master, slave = pty.openpty()
     try:
         config = tmp_path / "gripper.yaml"
@@ -159,7 +174,7 @@ def test_hardware_launch_selects_usb_camera(monkeypatch, tmp_path, enable_camera
         fence_by_executable = {}
         commands = collect_device_commands(
             monkeypatch, fence_by_executable=fence_by_executable,
-            gripper_config_file=str(config), enable_usb_camera=enable_camera,
+            gripper_config_file=str(config), **launch_configs,
         )
         executables = [Path(command[0]).name for command in commands]
         expected = ["rm_driver", "gripper_node"]
@@ -171,8 +186,8 @@ def test_hardware_launch_selects_usb_camera(monkeypatch, tmp_path, enable_camera
         }
         if enable_camera == "true":
             command = commands[executables.index("usb_camera_node")]
-            config_path = Path(get_package_share_directory("usb_camera")) / "config/usb_camera.yaml"
-            assert command[command.index("--params-file") + 1] == str(config_path)
+            params_file = command[command.index("--params-file") + 1]
+            assert Path(params_file).resolve() == camera_config.resolve()
             assert "enable_robot_control_services:=true" not in [arg.lower() for arg in command]
     finally:
         os.close(master)
@@ -213,6 +228,7 @@ def test_device_exit_shuts_down_group(monkeypatch, tmp_path, exiting_node, expec
         service = LaunchService()
         service.context.launch_configurations["gripper_config_file"] = str(config)
         if exiting_node == "usb_camera_node":
+            monkeypatch.chdir(WORKSPACE_ROOT)
             service.context.launch_configurations["enable_usb_camera"] = "true"
         devices = runpy.run_path(str(LAUNCH_FILE))["generate_launch_description"]()
         service.include_launch_description(LaunchDescription([
