@@ -31,11 +31,17 @@ def first_device_command(monkeypatch, config):
     return started.value.args[0]
 
 
-def collect_device_commands(monkeypatch, **launch_configs):
+def collect_device_commands(monkeypatch, *, fence_by_executable=None, **launch_configs):
     commands = []
 
     def intercept(action, context):
-        commands.append([perform_substitutions(context, arg) for arg in action.cmd])
+        command = [perform_substitutions(context, arg) for arg in action.cmd]
+        commands.append(command)
+        if fence_by_executable is not None:
+            action.prepare(context)
+            fence_by_executable[Path(command[0]).name] = action.process_details["env"].get(
+                "RM_DRIVER_ENABLE_ELECTRONIC_FENCE_ON_STARTUP",
+            )
         return None
 
     monkeypatch.setattr(ExecuteProcess, "execute", intercept)
@@ -145,18 +151,24 @@ def test_hardware_launch_forwards_default_and_explicit_gripper_config(monkeypatc
 @pytest.mark.parametrize("enable_camera", ["false", "true"])
 def test_hardware_launch_selects_usb_camera(monkeypatch, tmp_path, enable_camera):
     """开启后仅启动一个相机节点，并加载相机包内的默认参数。"""
+    monkeypatch.delenv("RM_DRIVER_ENABLE_ELECTRONIC_FENCE_ON_STARTUP", raising=False)
     master, slave = pty.openpty()
     try:
         config = tmp_path / "gripper.yaml"
         config.write_text(f"dex1_gripper_node:\n  ros__parameters:\n    serial_ports: [{os.ttyname(slave)}]\n")
+        fence_by_executable = {}
         commands = collect_device_commands(
-            monkeypatch, gripper_config_file=str(config), enable_usb_camera=enable_camera,
+            monkeypatch, fence_by_executable=fence_by_executable,
+            gripper_config_file=str(config), enable_usb_camera=enable_camera,
         )
         executables = [Path(command[0]).name for command in commands]
         expected = ["rm_driver", "gripper_node"]
         if enable_camera == "true":
             expected.append("usb_camera_node")
         assert sorted(executables) == sorted(expected)
+        assert fence_by_executable == {
+            executable: "true" if executable == "rm_driver" else None for executable in expected
+        }
         if enable_camera == "true":
             command = commands[executables.index("usb_camera_node")]
             config_path = Path(get_package_share_directory("usb_camera")) / "config/usb_camera.yaml"

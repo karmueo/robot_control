@@ -66,6 +66,56 @@ struct FakeFence {
 };
 }  // namespace
 
+TEST(Keepout, StartupEnablesTheTeachPendantBoxAndIsIdempotent) {
+    FakeFence sdk;
+    sdk.box.form = 1;
+    sdk.box.cube = {-2.0f, .45f, -2.0f, .22f, 0.0f, 2.0f};
+    const auto configured = sdk.box;
+
+    rm_driver::enable_configured_box_fence(sdk, nullptr);
+    EXPECT_TRUE(sdk.state.enable_state);
+    EXPECT_EQ(sdk.state.in_out_side, 0);
+    EXPECT_EQ(sdk.state.effective_region, 0);
+    EXPECT_TRUE(rm_driver::same_box(configured, sdk.box));
+    EXPECT_EQ(sdk.writes, 1);
+
+    rm_driver::enable_configured_box_fence(sdk, nullptr);
+    EXPECT_EQ(sdk.writes, 1);
+}
+
+TEST(Keepout, StartupRejectsInvalidBoxOrConflictingEnabledModeWithoutWriting) {
+    FakeFence sdk;
+    EXPECT_THROW(rm_driver::enable_configured_box_fence(sdk, nullptr), std::runtime_error);
+    sdk.box.form = 1;
+    EXPECT_THROW(rm_driver::enable_configured_box_fence(sdk, nullptr), std::runtime_error);
+    sdk.box.cube = {-2.0f, .45f, -2.0f, .22f, 0.0f, 2.0f};
+    sdk.state = {true, 1, 0};
+    EXPECT_THROW(rm_driver::enable_configured_box_fence(sdk, nullptr), std::runtime_error);
+    EXPECT_EQ(sdk.writes, 0);
+}
+
+TEST(Keepout, StartupChecksReadbackAfterEnabling) {
+    FakeFence sdk;
+    sdk.box.form = 1;
+    sdk.box.cube = {-2.0f, .45f, -2.0f, .22f, 0.0f, 2.0f};
+    sdk.reads_outside_mode = true;
+    EXPECT_THROW(rm_driver::enable_configured_box_fence(sdk, nullptr), std::runtime_error);
+    EXPECT_EQ(sdk.writes, 1);
+}
+
+TEST(Keepout, StartupRejectsBoxThatChangesDuringEnable) {
+    struct ChangingFence : FakeFence {
+        int rm_set_electronic_fence_enable(rm_robot_handle *handle, rm_electronic_fence_enable_t requested) {
+            box.cube.y_max_limit += .1f;
+            return FakeFence::rm_set_electronic_fence_enable(handle, requested);
+        }
+    } sdk;
+    sdk.box.form = 1;
+    sdk.box.cube = {-2.0f, .45f, -2.0f, .22f, 0.0f, 2.0f};
+    EXPECT_THROW(rm_driver::enable_configured_box_fence(sdk, nullptr), std::runtime_error);
+    EXPECT_EQ(sdk.writes, 1);
+}
+
 TEST(Keepout, FirstRequestInstallsAndLaterRequestsOnlyVerify) {
     FakeFence sdk;
     Request req;

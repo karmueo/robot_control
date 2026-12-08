@@ -1,4 +1,4 @@
-// RM75 protected MoveJ controller checks. SDK distances are metres.
+// RM75 electronic fence and protected MoveJ checks. SDK distances are metres.
 #pragma once
 
 #include "rm_define.h"
@@ -32,6 +32,45 @@ inline bool same_box(const rm_fence_config_t &a, const rm_fence_config_t &b) {
         near(x.x_min_limit, y.x_min_limit, 1e-6) && near(x.x_max_limit, y.x_max_limit, 1e-6) &&
         near(x.y_min_limit, y.y_min_limit, 1e-6) && near(x.y_max_limit, y.y_max_limit, 1e-6) &&
         near(x.z_min_limit, y.z_min_limit, 1e-6) && near(x.z_max_limit, y.z_max_limit, 1e-6);
+}
+
+constexpr rm_electronic_fence_enable_t whole_arm_inside{true, 0, 0};
+
+inline bool whole_arm_inside_enabled(const rm_electronic_fence_enable_t &state) {
+    return state.enable_state && state.in_out_side == whole_arm_inside.in_out_side &&
+           state.effective_region == whole_arm_inside.effective_region;
+}
+
+template<class SDK>
+void enable_configured_box_fence(SDK &sdk, rm_robot_handle *handle) {
+    const auto check_sdk = [](int result, const char *operation) {
+        if (result != 0) {
+            throw std::runtime_error(std::string("Electronic fence startup: ") + operation +
+                                     " failed, SDK " + std::to_string(result));
+        }
+    };
+    rm_fence_config_t configured{};
+    check_sdk(sdk.rm_get_electronic_fence_config(handle, &configured), "read current configuration");
+    const auto valid_range = [](float lower, float upper) {
+        return std::isfinite(lower) && std::isfinite(upper) && lower < upper;
+    };
+    const auto &box = configured.cube;
+    require_guard(configured.form == 1 && valid_range(box.x_min_limit, box.x_max_limit) &&
+                  valid_range(box.y_min_limit, box.y_max_limit) && valid_range(box.z_min_limit, box.z_max_limit),
+                  "Electronic fence startup: apply a valid cuboid in the teach pendant first");
+
+    rm_electronic_fence_enable_t state{};
+    check_sdk(sdk.rm_get_electronic_fence_enable(handle, &state), "read state");
+    if (!state.enable_state) {
+        check_sdk(sdk.rm_set_electronic_fence_enable(handle, whole_arm_inside), "enable");
+        check_sdk(sdk.rm_get_electronic_fence_enable(handle, &state), "read state after enable");
+
+        rm_fence_config_t confirmed{};
+        check_sdk(sdk.rm_get_electronic_fence_config(handle, &confirmed), "read configuration after enable");
+        require_guard(same_box(configured, confirmed), "Electronic fence startup: cuboid changed during enable");
+    }
+    require_guard(whole_arm_inside_enabled(state),
+                  "Electronic fence startup: controller did not confirm whole-arm inside mode");
 }
 
 inline bool covers(const rm_envelope_balls_list_t &actual, const rm_envelope_balls_list_t &needed) {
@@ -72,16 +111,21 @@ bool fence_firmware(const char (&version)[N]) {
         major == 1 && std::make_pair(minor, patch) >= std::make_pair(6u, 7u);
 }
 
-template<class SDK, class Request>
-void verify_installation(SDK &sdk, rm_robot_handle *handle, const Request &req) {
+template<class SDK>
+void verify_fence_support(SDK &sdk, rm_robot_handle *handle) {
     rm_robot_info_t info{};
     rm_arm_software_version_t version{};
-    int mode = -1;
     require_guard(!sdk.rm_get_robot_info(handle, &info) && info.arm_model == RM_MODEL_RM_75_E &&
                   info.arm_dof == 7 && info.robot_controller_version == 3, "requires RM75 Gen3");
     require_guard(!sdk.rm_get_arm_software_info(handle, &version) &&
                   fence_firmware(version.plan_info.version) && fence_firmware(version.ctrl_info.version),
                   "unverified real-mode fence firmware (requires V1.6.7 or later)");
+}
+
+template<class SDK, class Request>
+void verify_installation(SDK &sdk, rm_robot_handle *handle, const Request &req) {
+    verify_fence_support(sdk, handle);
+    int mode = -1;
     require_guard(!sdk.rm_get_arm_run_mode(handle, &mode) && mode == 1, "requires real mode");
     float install[3];
     require_guard(!sdk.rm_get_install_pose(handle, install, install+1, install+2), "installation unreadable");
@@ -116,13 +160,9 @@ void verify_fence(SDK &sdk, rm_robot_handle *handle, const Request &req, bool al
     auto read_box = [&] {
         return !sdk.rm_get_electronic_fence_config(handle, &actual) && same_box(desired, actual);
     };
-    const rm_electronic_fence_enable_t whole_arm_inside{true, 0, 0};
-    auto inside = [&] {
-        return state.enable_state && state.in_out_side == whole_arm_inside.in_out_side &&
-               state.effective_region == whole_arm_inside.effective_region;
-    };
     require_guard(!sdk.rm_get_electronic_fence_enable(handle, &state), "fence state unreadable");
-    if (state.enable_state) require_guard(inside() && read_box(), "active fence conflicts with whole-arm inside fence");
+    if (state.enable_state) require_guard(whole_arm_inside_enabled(state) && read_box(),
+                                         "active fence conflicts with whole-arm inside fence");
     else require_guard(allow_setup, "fence disabled during calibration");
 
     rm_envelope_balls_list_t needed{}, current{};
@@ -161,7 +201,7 @@ void verify_fence(SDK &sdk, rm_robot_handle *handle, const Request &req, bool al
                       "fence setup/readback failed");
         require_guard(!sdk.rm_set_electronic_fence_enable(handle, whole_arm_inside), "fence enable failed");
     }
-    require_guard(!sdk.rm_get_electronic_fence_enable(handle, &state) && inside() && read_box(),
+    require_guard(!sdk.rm_get_electronic_fence_enable(handle, &state) && whole_arm_inside_enabled(state) && read_box(),
                   "whole-arm inside fence readback failed");
     require_guard(covers(active.read(), needed), "active tool envelope changed");
 }

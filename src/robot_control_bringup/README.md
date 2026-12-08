@@ -51,6 +51,8 @@ ros2 launch \
   rm75_dex1.launch.py
 ```
 
+组合启动会启用控制器当前配置的长方体电子围栏，模式为墙内、整臂。请先在 `192.168.1.18` 示教端的「机械臂配置 → 电子围栏」应用现场边界。RM75 第三代控制器的规划和控制固件须为 V1.6.7 或以上。机械臂驱动会在开放运动接口前回读确认，围栏配置无效、使能失败或回读不一致时，组合启动会退出。[睿尔曼电子围栏设置](https://develop.realman-robotics.com/robot/teachingPendant/setting/#电子围栏) · [固件版本说明](https://develop.realman-robotics.com/robot/releaseNotes/releaseNotes/#v-1-6-7)
+
 需要同时开启末端 USB 相机时，使用以下命令。相机默认使用 `4.2` 物理端口，以 `1920×1080@30` 采集，并在 `/usb_camera/image_raw/compressed` 发布 `sensor_msgs/msg/CompressedImage` 原生 JPEG。启动用户需有该视频节点的读写权限。[相机配置与使用说明](../usb_camera/README.md)
 
 ```bash

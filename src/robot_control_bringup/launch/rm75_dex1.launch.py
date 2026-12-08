@@ -4,7 +4,9 @@ from pathlib import Path
 
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, GroupAction, IncludeLaunchDescription, OpaqueFunction
+from launch.actions import (
+    DeclareLaunchArgument, GroupAction, IncludeLaunchDescription, OpaqueFunction, SetEnvironmentVariable,
+)
 from launch.conditions import IfCondition
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration
@@ -34,6 +36,7 @@ def generate_launch_description():
                               description="开启末端 USB 相机"),
         GroupAction([
             SetParameter(name="enable_robot_control_services", value=True),
+            SetEnvironmentVariable("RM_DRIVER_ENABLE_ELECTRONIC_FENCE_ON_STARTUP", "true"),
             IncludeLaunchDescription(PythonLaunchDescriptionSource(
                 str(driver_share / "launch/rm_75_driver.launch.py")),
                 launch_arguments={"arm_config": LaunchConfiguration("arm_config")}.items()),

@@ -18,6 +18,7 @@
 #include "rm_driver/joint_command.hpp"
 #include "rm_driver/active_envelope.hpp"
 #include "rm_driver/guarded_dispatch.hpp"
+#include <cstdlib>
 #include <random>
 #include "rm_driver/udp_feedback.hpp"
 
@@ -3986,6 +3987,13 @@ RmArm::RmArm():
         throw std::runtime_error("Controller connection interrupted");
     }
     RCLCPP_INFO(this->get_logger(), "Connected to %s:%d", arm_ip_.c_str(), tcp_port_);
+
+    const char *startup_fence = std::getenv("RM_DRIVER_ENABLE_ELECTRONIC_FENCE_ON_STARTUP");
+    if (startup_fence && std::strcmp(startup_fence, "true") == 0) {
+        rm_driver::verify_fence_support(Rm_Api, robot_handle);
+        rm_driver::enable_configured_box_fence(Rm_Api, robot_handle);
+        RCLCPP_INFO(get_logger(), "Electronic fence enabled and verified (cuboid, whole arm inside)");
+    }
 
     /***************************************************end**********************************************/
 
