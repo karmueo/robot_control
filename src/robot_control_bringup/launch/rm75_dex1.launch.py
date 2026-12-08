@@ -1,17 +1,26 @@
-"""连接 RM75 和 Dex1-1 串口夹爪。"""
+"""启动 RM75、Dex1-1 串口夹爪和可选的末端 USB 相机。"""
 
 from pathlib import Path
 
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, GroupAction, IncludeLaunchDescription
+from launch.actions import DeclareLaunchArgument, GroupAction, IncludeLaunchDescription, OpaqueFunction
+from launch.conditions import IfCondition
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import SetParameter
 
 
+def _include_usb_camera(_context):
+    """在开启相机时加载相机包的启动文件和默认配置。"""
+    camera_share = Path(get_package_share_directory("usb_camera"))
+    return [IncludeLaunchDescription(PythonLaunchDescriptionSource(
+        str(camera_share / "launch/usb_camera.launch.py"),
+    ))]
+
+
 def generate_launch_description():
-    """启动 RM75 和 Dex1-1 控制节点。"""
+    """声明组合启动参数并按选项加载各设备节点。"""
     driver_share = Path(get_package_share_directory("rm_driver"))
     gripper_share = Path(get_package_share_directory("unitree_gripper"))
     return LaunchDescription([
@@ -21,6 +30,8 @@ def generate_launch_description():
             gripper_share / "config/gripper.yaml"), description="Dex1-1 串口与控制参数 YAML 文件"),
         DeclareLaunchArgument("gripper_network_interface", default_value="",
                               description="已弃用：保留用于兼容旧启动命令，不参与串口选择"),
+        DeclareLaunchArgument("enable_usb_camera", default_value="false", choices=["true", "false"],
+                              description="开启末端 USB 相机"),
         GroupAction([
             SetParameter(name="enable_robot_control_services", value=True),
             IncludeLaunchDescription(PythonLaunchDescriptionSource(
@@ -33,4 +44,8 @@ def generate_launch_description():
                 "config_file": LaunchConfiguration("gripper_config_file"),
                 "network_interface": LaunchConfiguration("gripper_network_interface"),
             }.items()),
+        GroupAction(
+            actions=[OpaqueFunction(function=_include_usb_camera)],
+            condition=IfCondition(LaunchConfiguration("enable_usb_camera")),
+        ),
     ])

@@ -4,7 +4,7 @@ from pathlib import Path
 
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, OpaqueFunction
+from launch.actions import DeclareLaunchArgument, OpaqueFunction, Shutdown
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
 from launch_ros.parameter_descriptions import ParameterValue
@@ -35,6 +35,7 @@ def _camera_node(context):
         executable="usb_camera_node",
         output="screen",
         parameters=[str(config), overrides],
+        on_exit=Shutdown(reason="末端 USB 相机节点已退出"),
     )]
 
 

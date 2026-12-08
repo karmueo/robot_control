@@ -1,12 +1,13 @@
 <package format="3">
   <name>robot_control_bringup</name>
   <version>0.1.0</version>
-  <description>RM75 and Dex1-1 launch files</description>
+  <description>RM75、Dex1-1 和末端 USB 相机的组合启动。</description>
   <maintainer email="maintainer@example.com">FastUMI Maintainer</maintainer>
   <license>MIT</license>
   <buildtool_depend>ament_cmake</buildtool_depend>
   <exec_depend>rm_driver</exec_depend>
   <exec_depend>unitree_gripper</exec_depend>
+  <exec_depend>usb_camera</exec_depend>
   <exec_depend>ament_index_python</exec_depend>
   <exec_depend>launch</exec_depend>
   <exec_depend>launch_ros</exec_depend>

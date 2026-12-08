@@ -1,6 +1,6 @@
 # 一键启动 RM75 机械臂与 Dex1-1 夹爪
 
-在 Ubuntu 22.04（AArch64）、ROS 2 Humble 主机上，使用一个启动文件同时运行机械臂和夹爪驱动。以下命令均从工作区根目录执行。已构建工作区的用户可直接从第 2 节开始。[组合启动文件](launch/rm75_dex1.launch.py)
+在 Ubuntu 22.04（AArch64）、ROS 2 Humble 主机上，使用一个启动文件同时运行机械臂和夹爪驱动，并可同时开启末端 USB 相机。以下命令均从工作区根目录执行。已构建工作区的用户可直接从第 2 节开始。[组合启动文件](launch/rm75_dex1.launch.py)
 
 ## 1 首次构建
 
@@ -51,6 +51,15 @@ ros2 launch \
   rm75_dex1.launch.py
 ```
 
+需要同时开启末端 USB 相机时，使用以下命令。相机默认使用 `4.2` 物理端口，以 `1920×1080@30` 采集，并在 `/usb_camera/image_raw/compressed` 发布 `sensor_msgs/msg/CompressedImage` 原生 JPEG。启动用户需有该视频节点的读写权限。[相机配置与使用说明](../usb_camera/README.md)
+
+```bash
+ros2 launch \
+  robot_control_bringup \
+  rm75_dex1.launch.py \
+  enable_usb_camera:=true
+```
+
 **表 4　组合启动命令与参数**
 
 | 支持的参数／配置项 | 参数作用 | 输入/输出 | 默认值/支持的值 |
@@ -60,12 +69,13 @@ ros2 launch \
 | `arm_config` | 指定机械臂 ROS 参数文件 | 输入 YAML 文件 | 默认使用已安装的 `rm_driver/config/rm_75_config.yaml` |
 | `gripper_config_file` | 指定夹爪 ROS 参数文件 | 输入 YAML 文件 | 默认使用已安装的 `unitree_gripper/config/gripper.yaml` |
 | `gripper_network_interface` | 兼容旧版网卡参数，已弃用 | 输入字符串 | 默认空字符串；传入非空值会提示迁移，串口仍由 `serial_ports` 决定 |
+| `enable_usb_camera` | 同时启动末端 USB 相机 | `true` 或 `false` | 默认 `false` |
 
-启动后，两个驱动的日志都显示在当前终端。按 `Ctrl+C` 可停止整组；任一驱动进程退出时，组合启动也会结束。[机械臂启动文件](../rm_driver/launch/rm_75_driver.launch.py) · [夹爪启动文件](../unitree_gripper/launch/gripper.launch.py)
+各设备的日志显示在当前终端。按 `Ctrl+C` 可停止整组。任一已启动的设备进程退出时，组合启动也会结束。[机械臂启动文件](../rm_driver/launch/rm_75_driver.launch.py) · [夹爪启动文件](../unitree_gripper/launch/gripper.launch.py)
 
 设备连接成功后，两个驱动提供以下业务接口。表中 RM75 的默认反馈话题在收到新的有效 UDP 数据时发布。
 
-**表 5　RM75 与 Dex1-1 提供的服务**
+**表 5　提供的服务**
 
 | ROS 2 服务 | 描述 | 类型 |
 | --- | --- | --- |
@@ -74,7 +84,7 @@ ros2 launch \
 | `/robot_control/return_home` | 以 20% 速度回到控制器保存的初始位姿。收到到位事件且各轴误差在 0.1° 内时返回成功，超时为 120 秒。 | `std_srvs/srv/Trigger` |
 | `/robot_control/set_initial_pose` | 读取当前实测关节角并保存到机械臂控制器，作为新的初始位姿。 | `std_srvs/srv/Trigger` |
 
-**表 6　RM75 与 Dex1-1 发布的话题**
+**表 6　发布的话题**
 
 <table>
   <thead>
@@ -109,12 +119,14 @@ ros2 launch \
     <tr><td><code>/rm_driver/movel_result</code></td><td>处理 MoveL 直线运动命令后发布的结果。</td><td><code>std_msgs/msg/Bool</code></td></tr>
     <tr><th colspan="3" align="center">夹爪话题</th></tr>
     <tr><td><code>/motion_control/gripper_state</code></td><td>在线夹爪电机的实测平均开度，0.0 全闭、1.0 全开。控制循环默认 50 Hz，有有效反馈时发布。</td><td><code>std_msgs/msg/Float32</code></td></tr>
+    <tr><th colspan="3" align="center">末端 USB 相机话题（<code>enable_usb_camera:=true</code> 时发布）</th></tr>
+    <tr><td><code>/usb_camera/image_raw/compressed</code></td><td>相机原生 JPEG 帧，默认 1920×1080、30 FPS。<code>format</code> 为 <code>jpeg</code>，<code>data</code> 为相机帧的原始字节。</td><td><code>sensor_msgs/msg/CompressedImage</code></td></tr>
   </tbody>
 </table>
 
 表 6 中的命令结果话题列举了 MoveJ 和 MoveL。运行 `ros2 node info /rm_driver` 可查看当前机械臂驱动的完整接口列表。
 
-**表 7　RM75 与 Dex1-1 订阅的话题**
+**表 7　订阅的话题**
 
 <table>
   <thead>

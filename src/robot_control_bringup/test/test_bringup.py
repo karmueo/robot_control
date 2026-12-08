@@ -1,4 +1,4 @@
-"""从硬件 launch 入口验证 RM75 与夹爪串口配置转发。"""
+"""验证组合启动的设备选项、参数转发和退出处理。"""
 
 import os
 from pathlib import Path
@@ -142,8 +142,37 @@ def test_hardware_launch_forwards_default_and_explicit_gripper_config(monkeypatc
         os.close(m_fd)
 
 
-@pytest.mark.parametrize("exiting_node", ["rm_driver", "gripper_node"])
-def test_device_exit_shuts_down_group(monkeypatch, tmp_path, exiting_node):
+@pytest.mark.parametrize("enable_camera", ["false", "true"])
+def test_hardware_launch_selects_usb_camera(monkeypatch, tmp_path, enable_camera):
+    """开启后仅启动一个相机节点，并加载相机包内的默认参数。"""
+    master, slave = pty.openpty()
+    try:
+        config = tmp_path / "gripper.yaml"
+        config.write_text(f"dex1_gripper_node:\n  ros__parameters:\n    serial_ports: [{os.ttyname(slave)}]\n")
+        commands = collect_device_commands(
+            monkeypatch, gripper_config_file=str(config), enable_usb_camera=enable_camera,
+        )
+        executables = [Path(command[0]).name for command in commands]
+        expected = ["rm_driver", "gripper_node"]
+        if enable_camera == "true":
+            expected.append("usb_camera_node")
+        assert sorted(executables) == sorted(expected)
+        if enable_camera == "true":
+            command = commands[executables.index("usb_camera_node")]
+            config_path = Path(get_package_share_directory("usb_camera")) / "config/usb_camera.yaml"
+            assert command[command.index("--params-file") + 1] == str(config_path)
+            assert "enable_robot_control_services:=true" not in [arg.lower() for arg in command]
+    finally:
+        os.close(master)
+        os.close(slave)
+
+
+@pytest.mark.parametrize(("exiting_node", "expected"), [
+    ("rm_driver", "RM75 驱动已退出"),
+    ("gripper_node", "夹爪控制节点已退出"),
+    ("usb_camera_node", "末端 USB 相机节点已退出"),
+])
+def test_device_exit_shuts_down_group(monkeypatch, tmp_path, exiting_node, expected):
     from launch import LaunchDescription, LaunchService
     from launch.actions import OpaqueFunction, RegisterEventHandler, Shutdown, TimerAction
     from launch.event_handlers import OnShutdown
@@ -155,6 +184,8 @@ def test_device_exit_shuts_down_group(monkeypatch, tmp_path, exiting_node):
 
     def substitute_executable(substitution, context):
         executable = perform_substitutions(context, substitution.executable)
+        if executable == exiting_node == "usb_camera_node":
+            return "/bin/false"
         return "/bin/true" if executable == exiting_node else str(waiting)
 
     monkeypatch.setattr(ExecutableInPackage, "perform", substitute_executable)
@@ -169,6 +200,8 @@ def test_device_exit_shuts_down_group(monkeypatch, tmp_path, exiting_node):
         config.write_text(f"dex1_gripper_node:\n  ros__parameters:\n    serial_ports: [{os.ttyname(slave)}]\n")
         service = LaunchService()
         service.context.launch_configurations["gripper_config_file"] = str(config)
+        if exiting_node == "usb_camera_node":
+            service.context.launch_configurations["enable_usb_camera"] = "true"
         devices = runpy.run_path(str(LAUNCH_FILE))["generate_launch_description"]()
         service.include_launch_description(LaunchDescription([
             RegisterEventHandler(OnShutdown(on_shutdown=[OpaqueFunction(function=record_shutdown)])),
@@ -176,7 +209,6 @@ def test_device_exit_shuts_down_group(monkeypatch, tmp_path, exiting_node):
             devices,
         ]))
         assert service.run() == 0
-        expected = "RM75 驱动已退出" if exiting_node == "rm_driver" else "夹爪控制节点已退出"
         assert reasons[0] == expected
         assert "test timeout" not in reasons
     finally:
