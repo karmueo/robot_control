@@ -123,6 +123,7 @@ ros2 launch \
     <tr><td><code>/rm_driver/movej_result</code></td><td>处理 MoveJ 关节运动命令后发布的结果。</td><td><code>std_msgs/msg/Bool</code></td></tr>
     <tr><td><code>/rm_driver/movel_result</code></td><td>处理 MoveL 直线运动命令后发布的结果。</td><td><code>std_msgs/msg/Bool</code></td></tr>
     <tr><th colspan="3" align="center">夹爪话题</th></tr>
+    <tr><td><code>/motion_control/gripper_feedback</code></td><td>在线侧平均开度和左右反馈代次。</td><td><code>rm_ros_interfaces/msg/Dex1Opening</code></td></tr>
     <tr><td><code>/motion_control/gripper_state</code></td><td>在线夹爪电机的实测平均开度，0.0 全闭、1.0 全开。控制循环默认 50 Hz，有有效反馈时发布。</td><td><code>std_msgs/msg/Float32</code></td></tr>
     <tr><th colspan="3" align="center">末端 USB 相机话题（<code>enable_usb_camera:=true</code> 时发布）</th></tr>
     <tr><td><code>/usb_camera/image_raw/compressed</code></td><td>相机原生 JPEG 帧，默认 1920×1080、30 FPS。<code>format</code> 为 <code>jpeg</code>，<code>data</code> 为相机帧的原始字节。</td><td><code>sensor_msgs/msg/CompressedImage</code></td></tr>
@@ -229,7 +230,8 @@ ros2 launch \
     <tr><td><code>/rm_driver/get_force_data_cmd</code></td><td>查询力传感器数据。</td><td><code>std_msgs/msg/Empty</code></td></tr>
     <tr><td><code>/rm_driver/clear_system_err_cmd</code></td><td>清除系统错误。</td><td><code>std_msgs/msg/Empty</code></td></tr>
     <tr><th colspan="3" align="center">夹爪话题</th></tr>
-    <tr><td><code>/motion_control/gripper_command</code></td><td>设置 Dex1-1 目标开度，0.0 全闭、1.0 全开。</td><td><code>std_msgs/msg/Float32</code></td></tr>
+    <tr><td><code>/motion_control/gripper_target</code></td><td>设置 Dex1-1 目标开度，附带最新 gripper_feedback 的左右代次。</td><td><code>rm_ros_interfaces/msg/Dex1Opening</code></td></tr>
+    <tr><td><code>/motion_control/gripper_command</code></td><td>旧版开度命令，默认关闭。启用 enable_legacy_command 后无法校验消息代次。</td><td><code>std_msgs/msg/Float32</code></td></tr>
   </tbody>
 </table>
 

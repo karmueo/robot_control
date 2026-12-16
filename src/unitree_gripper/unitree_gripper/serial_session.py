@@ -27,6 +27,7 @@ class MotorFeedback:
     entered_foc: bool
     fault_reason: str
     unconfirmed_brake_reason: str
+    epoch: int = 0
 
 
 def find_running_server_pids(proc_root: Path = Path("/proc")) -> List[str]:
@@ -282,12 +283,15 @@ class SerialGripperSession:
             for motor_id, port in self._port_by_motor_id.items()
         }
 
-    def set_target(self, side: str, output_rad: float) -> None:
-        """向指定侧的 PortWorker 更新输出端目标角度（弧度）。"""
+    def set_target(self, side: str, output_rad: float, *, feedback_epoch: Optional[int] = None) -> None:
+        """更新指定侧的目标，给定反馈代次时拒绝经过断线恢复的目标。"""
         route = self._side_routes.get(side)
         if route is not None:
             worker, motor_id = route
-            worker.set_target(motor_id, float(output_rad))
+            if feedback_epoch is None:
+                worker.set_target(motor_id, float(output_rad))
+            else:
+                worker.set_target(motor_id, float(output_rad), feedback_epoch)
 
     def clear_target(self, side: str) -> None:
         """清除指定侧的待发目标。"""
@@ -318,6 +322,7 @@ class SerialGripperSession:
                     entered_foc=bool(info["entered_foc"]),
                     fault_reason=str(info["fault_reason"]),
                     unconfirmed_brake_reason=str(info["unconfirmed_brake_reason"]),
+                    epoch=int(info["epoch"]),
                 )
         return feedback, port_errors
 

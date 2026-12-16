@@ -1,6 +1,7 @@
 dex1_gripper_node:
   ros__parameters:
     serial_ports: []
+    enable_legacy_command: false
     cmd_topic_name: /motion_control/gripper_command
     state_topic_name: /motion_control/gripper_state
     pos_close_rad: 0.02

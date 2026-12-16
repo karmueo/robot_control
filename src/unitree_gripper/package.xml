@@ -10,6 +10,7 @@
   <build_depend>python3-dev</build_depend>
   <depend>libserialport-dev</depend>
   <exec_depend>rclpy</exec_depend>
+  <exec_depend>rm_ros_interfaces</exec_depend>
   <exec_depend>ament_index_python</exec_depend>
   <exec_depend>std_msgs</exec_depend>
   <exec_depend>launch</exec_depend>

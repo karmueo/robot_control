@@ -6,6 +6,7 @@ from pathlib import Path
 import pty
 import threading
 import time
+from unittest.mock import patch
 
 import pytest
 import rclpy
@@ -13,6 +14,7 @@ from rcl_interfaces.msg import Parameter, ParameterType, ParameterValue
 from rcl_interfaces.srv import GetParameters, SetParameters
 from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
+from rm_ros_interfaces.msg import Dex1Opening
 from std_msgs.msg import Float32
 
 from unitree_gripper.control import ratio_to_rad
@@ -144,39 +146,63 @@ def test_dual_side_topics_disconnect_recovery_and_resync(tmp_path):
         bridge = gripper_node.Dex1GripperNode(session_factory=session_factory)
         probe = Node("gripper_test_probe")
         states = []
+        aggregate_states = []
+        left_states = []
+        probe.create_subscription(Dex1Opening, gripper_node.LEFT_STATE_TOPIC, left_states.append, 10)
+        left_pub = probe.create_publisher(Dex1Opening, gripper_node.LEFT_COMMAND_TOPIC, 10)
+        right_states = []
         probe.create_subscription(
             Float32, "/motion_control/gripper_state", lambda msg: states.append(msg.data), 10
         )
-        cmd_pub = probe.create_publisher(Float32, "/motion_control/gripper_command", 10)
+        probe.create_subscription(Dex1Opening, gripper_node.FEEDBACK_TOPIC, aggregate_states.append, 10)
+        probe.create_subscription(Dex1Opening, gripper_node.RIGHT_STATE_TOPIC, right_states.append, 10)
+        assert not bridge.get_subscriptions_info_by_topic("/motion_control/gripper_command")
+        target_pub = probe.create_publisher(Dex1Opening, gripper_node.TARGET_TOPIC, 10)
+        right_pub = probe.create_publisher(Dex1Opening, gripper_node.RIGHT_COMMAND_TOPIC, 10)
 
         # 首条命令前：发布双侧平均开度 0.4，不发送任何 FOC 运动命令
-        assert _spin_until([bridge, probe], lambda: len(states) >= 2)
+        assert _spin_until([bridge, probe], lambda: len(states) >= 2 and left_states and right_states and aggregate_states)
         assert states[-1] == pytest.approx(0.4, abs=1e-3)
+        assert right_states[-1].opening == pytest.approx(0.6, abs=1e-3)
         assert not [r for r in transport.records if r[1] == 1 and r[3] > 0.0]
+        assert right_states[-1].left_feedback_epoch == 0
+        assert left_states[-1].opening == pytest.approx(0.2, abs=1e-3)
+        assert left_states[-1].right_feedback_epoch == 0
+        assert left_states[-1].left_feedback_epoch > 0
+        previous_right_epoch = right_states[-1].right_feedback_epoch
+        right_pub.publish(Dex1Opening(opening=0.75, right_feedback_epoch=previous_right_epoch))
+        assert _spin_until([bridge, probe], lambda: right_states[-1].opening > 0.61)
+        assert not [r for r in transport.records if r[0] == 1 and r[1] == 1 and r[3] > 0.0]
+
+        left_pub.publish(Dex1Opening(opening=0.4, left_feedback_epoch=left_states[-1].left_feedback_epoch))
+        assert _spin_until([bridge, probe], lambda: left_states[-1].opening > 0.21)
+        assert bridge._controller.targets == pytest.approx({"left": 0.4, "right": 0.75})
 
         # 发送开度 0.8：指令从各自实测位置开始（left=left_q, right=right_q）
-        cmd_pub.publish(Float32(data=0.8))
+        both = aggregate_states[-1]
+        target_pub.publish(Dex1Opening(opening=0.8, left_feedback_epoch=both.left_feedback_epoch,
+                                       right_feedback_epoch=both.right_feedback_epoch))
         assert _spin_until(
             [bridge, probe],
-            lambda: any(r[0] == 1 and r[1] == 1 and r[3] > 0.0 for r in transport.records),
+            lambda: bridge._controller.targets == pytest.approx({"left": 0.8, "right": 0.8}),
         )
         first_left_foc = next(
             r for r in transport.records if r[0] == 1 and r[1] == 1 and r[3] > 0.0
         )
         assert first_left_foc[2] == pytest.approx(left_q * 25.0, abs=1e-3)
 
-        # 非法开度被忽略，保持 target_ratio=0.8
-        cmd_pub.publish(Float32(data=float("nan")))
+        # 非法开度被忽略，两侧目标保持在 0.8。
+        target_pub.publish(Dex1Opening(opening=float("nan"), left_feedback_epoch=both.left_feedback_epoch,
+                                       right_feedback_epoch=both.right_feedback_epoch))
         for _ in range(5):
             rclpy.spin_once(bridge, timeout_sec=0.01)
-        assert bridge._controller.target_ratio == pytest.approx(0.8)
+        assert bridge._controller.targets == pytest.approx({"left": 0.8, "right": 0.8})
 
         # 右侧超时后只保留左侧反馈，且右侧不再收到新目标
         right_motor.online = False
         assert _spin_until(
             [bridge, probe],
-            lambda: "right" not in bridge._controller.last_feedback
-            or not bridge._controller._fresh("right", bridge._monotonic_clock()),
+            lambda: not bridge._controller.has_fresh_feedback("right", bridge._monotonic_clock()),
             timeout_s=1.0,
         )
         right_foc_mark = len(transport.records)
@@ -188,6 +214,10 @@ def test_dual_side_topics_disconnect_recovery_and_resync(tmp_path):
             timeout_s=1.0,
         )
         assert not [r for r in transport.records[right_foc_mark:] if r[0] == 0 and r[1] == 1]
+        right_pub.publish(Dex1Opening(opening=1.0, right_feedback_epoch=previous_right_epoch))
+        for _ in range(5):
+            rclpy.spin_once(bridge, timeout_sec=0.02)
+        assert "right" not in bridge._controller.targets
 
         # 全部失联后停止发布状态
         left_motor.online = False
@@ -196,19 +226,54 @@ def test_dual_side_topics_disconnect_recovery_and_resync(tmp_path):
             lambda: bridge._controller.current_ratio(bridge._monotonic_clock()) is None,
             timeout_s=1.0,
         )
+        with patch.object(bridge._state_publisher, "publish", wraps=bridge._state_publisher.publish) as publish:
+            for _ in range(8):
+                rclpy.spin_once(bridge, timeout_sec=0.015)
+                rclpy.spin_once(probe, timeout_sec=0.015)
+            publish.assert_not_called()
         states.clear()
-        for _ in range(8):
-            rclpy.spin_once(bridge, timeout_sec=0.015)
-            rclpy.spin_once(probe, timeout_sec=0.015)
-        assert not states
 
-        # 左侧在新的实测位置 0.5 恢复上线 -> 重新同步 cmd_q=new_pos 并继续发布
+        # 左侧恢复后继续发布实测开度，等待新目标。
         new_left_q = ratio_to_rad(0.5, 0.02, 5.0)
         left_motor.rotor_q = new_left_q * 25.0
         left_motor.online = True
         assert _spin_until([bridge, probe], lambda: len(states) >= 1, timeout_s=1.0)
         assert states[-1] == pytest.approx(0.5, abs=0.05)
         assert bridge._controller.cmd_q["left"] == pytest.approx(new_left_q, abs=0.2)
+        assert not bridge._controller.targets
+
+        right_states.clear()
+        right_motor.online = True
+        assert _spin_until([bridge, probe], lambda: right_states)
+        recovered_epoch = right_states[-1].right_feedback_epoch
+        assert recovered_epoch != previous_right_epoch
+        right_foc_mark = len(transport.records)
+        bridge._session.set_target("right", 5.0, feedback_epoch=previous_right_epoch)
+        right_pub.publish(Dex1Opening(opening=1.0, right_feedback_epoch=previous_right_epoch))
+        for _ in range(8):
+            rclpy.spin_once(bridge, timeout_sec=0.02)
+        assert not [r for r in transport.records[right_foc_mark:] if r[0] == 0 and r[1] == 1 and r[3] > 0.0]
+        right_pub.publish(Dex1Opening(opening=1.0, right_feedback_epoch=recovered_epoch))
+        assert _spin_until(
+            [bridge, probe],
+            lambda: any(r[0] == 0 and r[1] == 1 and r[3] > 0.0 for r in transport.records[right_foc_mark:]),
+        )
+
+        # 暂停 ROS 回调，让串口线程独立完成目标超时和制动。
+        right_pub.publish(Dex1Opening(opening=0.0, right_feedback_epoch=recovered_epoch))
+        def braked_with_new_epoch():
+            fb = bridge._session.read_feedback()[0]["right"]
+            return fb.valid and fb.mode == 0 and fb.epoch != recovered_epoch
+
+        assert _spin_until([probe], braked_with_new_epoch, timeout_s=1.0)
+        mark = len(transport.records)
+        right_states.clear()
+        assert _spin_until(
+            [bridge, probe],
+            lambda: right_states and right_states[-1].right_feedback_epoch != recovered_epoch,
+        )
+        assert "right" not in bridge._controller.targets
+        assert not any(r[0] == 0 and r[1] == 1 for r in transport.records[mark:])
     finally:
         if probe is not None:
             probe.destroy_node()
@@ -261,11 +326,13 @@ def test_runtime_speed_parameter_and_startup_validation(tmp_path):
                     bridge_bad.destroy_node()
 
         rclpy.try_shutdown()
-        rclpy.init(domain_id=215)
+        rclpy.init(args=["--ros-args", "-p", "enable_legacy_command:=true"], domain_id=215)
 
         bridge = gripper_node.Dex1GripperNode(session_factory=session_factory)
         caller = Node("speed_param_client")
         try:
+            legacy = [s for s in bridge.subscriptions if s.topic_name == "/motion_control/gripper_command"]
+            assert len(legacy) == 1 and legacy[0].qos_profile.depth == 1
             # 默认值为 6.0 rad/s
             assert _get_speed_param(caller, [bridge, caller]) == pytest.approx(6.0)
 
@@ -273,7 +340,7 @@ def test_runtime_speed_parameter_and_startup_validation(tmp_path):
             res_pre = _set_speed_param(caller, [bridge, caller], 2.0)
             assert res_pre.successful
             assert bridge._controller.max_speed_rad_s == pytest.approx(2.0)
-            assert bridge._controller.target_ratio is None
+            assert not bridge._controller.targets
             for _ in range(5):
                 rclpy.spin_once(bridge, timeout_sec=0.02)
             assert not [r for r in transport.records if r[1] == 1 and r[3] > 0.0]
@@ -284,14 +351,14 @@ def test_runtime_speed_parameter_and_startup_validation(tmp_path):
             cmd_pub.publish(Float32(data=1.0))
             assert _spin_until(
                 [bridge, caller],
-                lambda: bridge._controller.target_ratio == pytest.approx(1.0)
+                lambda: bridge._controller.targets.get("left") == pytest.approx(1.0)
                 and "left" in bridge._controller.cmd_q
                 and bridge._controller.cmd_q["left"] > 1.01,
             )
 
             res_slow = _set_speed_param(caller, [bridge, caller], 1.0)
             assert res_slow.successful
-            assert bridge._controller.target_ratio == pytest.approx(1.0)
+            assert bridge._controller.targets["left"] == pytest.approx(1.0)
             prev_cmd = bridge._controller.cmd_q["left"]
             # 在 20 ms 周期下，下一周期步长最多为 1.0 * 0.02 = 0.02 rad
             bridge._last_tick = bridge._monotonic_clock() - 0.02
@@ -308,7 +375,7 @@ def test_runtime_speed_parameter_and_startup_validation(tmp_path):
                 res_bad = _set_speed_param(caller, [bridge, caller], bad)
                 assert not res_bad.successful
                 assert bridge._controller.max_speed_rad_s == pytest.approx(27.0)
-                assert bridge._controller.target_ratio == pytest.approx(1.0)
+                assert bridge._controller.targets["left"] == pytest.approx(1.0)
         finally:
             caller.destroy_node()
             bridge.destroy_node()
@@ -338,6 +405,8 @@ def test_deprecated_network_interface_parameter_warns_and_runs(tmp_path):
     try:
         bridge = gripper_node.Dex1GripperNode(session_factory=session_factory)
         assert bridge._session.online_sides == ("left",)
+        assert not bridge.get_subscriptions_info_by_topic(gripper_node.RIGHT_COMMAND_TOPIC)
+        assert not bridge.get_publishers_info_by_topic(gripper_node.RIGHT_STATE_TOPIC)
     finally:
         if bridge is not None:
             bridge.destroy_node()

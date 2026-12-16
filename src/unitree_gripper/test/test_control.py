@@ -20,11 +20,11 @@ def test_endpoint_mapping_and_invalid_command():
     assert rad_to_ratio(5.0, 0.02, 5.0) == pytest.approx(1.0)
     assert rad_to_ratio(10.0, 0.02, 5.0) == pytest.approx(1.0)
     controller = GripperControl()
-    assert controller.target_ratio == 1.0
+    assert controller.targets == {"left": 1.0, "right": 1.0}
     assert controller.max_speed_rad_s == pytest.approx(DEFAULT_SPEED_RAD_S)
     for value in (-0.1, 1.1, math.nan, math.inf, -math.inf):
         assert not controller.set_target(value)
-        assert controller.target_ratio == 1.0
+        assert controller.targets == {"left": 1.0, "right": 1.0}
     assert controller.set_target(0.5)
 
 
@@ -36,6 +36,16 @@ def test_first_feedback_starts_from_actual_and_is_speed_limited():
     commands = controller.next_commands(10.0, 0.02)
     assert commands == {"left": pytest.approx(0.14)}
     assert controller.current_ratio(10.0) == pytest.approx(0.0)
+
+
+def test_feedback_snapshot_age_bounds():
+    controller = GripperControl(feedback_timeout_s=0.5)
+    for timestamp in (9.49, 10.01, math.nan, math.inf):
+        assert not controller.update_feedback("left", 1.0, timestamp, now=10.0)
+        assert not controller.has_fresh_feedback("left", 10.0)
+    assert controller.update_feedback("left", 1.0, 9.5, now=10.0)
+    assert controller.has_fresh_feedback("left", 10.0)
+    assert not controller.has_fresh_feedback("left", 10.01)
 
 
 def test_hold_error_limits_stalled_motor_both_directions():
@@ -62,12 +72,16 @@ def test_only_fresh_sides_contribute_to_command_and_state():
     controller.update_feedback("right", 5.0, 10.0)
     assert controller.current_ratio(10.0) == pytest.approx(0.5)
     assert set(controller.next_commands(10.0, 0.02)) == {"left", "right"}
+    controller.update_feedback("right", 5.0, 10.4)
     controller.update_feedback("right", 5.0, 10.6)
     assert set(controller.next_commands(10.6, 0.02)) == {"right"}
     assert controller.current_ratio(10.6) == pytest.approx(1.0)
     assert controller.next_commands(11.2, 0.02) == {}
     assert controller.current_ratio(11.2) is None
     controller.update_feedback("left", 1.0, 11.3)
+    assert controller.next_commands(11.3, 0.02) == {}
+    assert not controller.set_target(1.0, side="right", now=11.3)
+    assert controller.set_target(1.0, side="left", now=11.3)
     assert controller.next_commands(11.3, 0.02)["left"] == pytest.approx(1.12)
 
 
@@ -87,7 +101,7 @@ def test_speed_validation_bounds(bad_speed):
     assert controller.max_speed_rad_s == pytest.approx(27.0)
     assert not controller.set_max_speed(bad_speed)
     assert controller.max_speed_rad_s == pytest.approx(27.0)
-    assert controller.target_ratio == pytest.approx(0.5)
+    assert controller.targets == {"left": 0.5, "right": 0.5}
 
 
 def test_bidirectional_speed_step_reversal_and_target_truncation():

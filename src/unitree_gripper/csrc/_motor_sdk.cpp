@@ -321,8 +321,9 @@ PyObject* snapshot_to_py(const PortSnapshot& snap) {
     for (const auto& m : snap.motors) {
         PyObject* key = PyLong_FromLong(m.motor_id);
         PyObject* info = Py_BuildValue(
-            "{s:O,s:d,s:d,s:d,s:d,s:i,s:O,s:s,s:s}",
+            "{s:O,s:K,s:d,s:d,s:d,s:d,s:i,s:O,s:s,s:s}",
             "valid", m.feedback_valid ? Py_True : Py_False,
+            "epoch", static_cast<unsigned long long>(m.feedback_epoch),
             "position", static_cast<double>(m.position),
             "velocity", static_cast<double>(m.velocity),
             "torque", static_cast<double>(m.torque),
@@ -627,14 +628,17 @@ PyObject* PortWorker_start(PyPortWorkerObject* self, PyObject*) {
 PyObject* PortWorker_set_target(PyPortWorkerObject* self, PyObject* args) {
     int motor_id = 0;
     double output_q = 0.0;
-    if (!PyArg_ParseTuple(args, "id", &motor_id, &output_q)) {
+    unsigned long long epoch = 0;
+    if (!PyArg_ParseTuple(args, "id|K", &motor_id, &output_q, &epoch)) {
         return nullptr;
     }
     if (!self->worker) {
         PyErr_SetString(PyExc_RuntimeError, "PortWorker 未初始化");
         return nullptr;
     }
-    self->worker->set_target(motor_id, static_cast<float>(output_q));
+    const std::optional<uint64_t> expected_epoch = PyTuple_GET_SIZE(args) == 3
+        ? std::optional<uint64_t>(epoch) : std::nullopt;
+    self->worker->set_target(motor_id, static_cast<float>(output_q), expected_epoch);
     Py_RETURN_NONE;
 }
 

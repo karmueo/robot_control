@@ -1,5 +1,6 @@
 """Unitree Dex1-1 串口直控与 ROS 2 归一化夹爪话题控制节点。"""
 
+from functools import partial
 import math
 import signal
 import time
@@ -11,6 +12,7 @@ from rclpy.exceptions import ParameterUninitializedException
 from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
 from rclpy.parameter import Parameter
+from rm_ros_interfaces.msg import Dex1Opening
 from std_msgs.msg import Float32
 
 from unitree_gripper.control import (
@@ -20,6 +22,13 @@ from unitree_gripper.control import (
     is_valid_speed_rad_s,
 )
 from unitree_gripper.serial_session import SerialGripperSession
+
+TARGET_TOPIC = "/motion_control/gripper_target"
+FEEDBACK_TOPIC = "/motion_control/gripper_feedback"
+LEFT_COMMAND_TOPIC = "/motion_control/left_gripper_command"
+LEFT_STATE_TOPIC = "/motion_control/left_gripper_state"
+RIGHT_COMMAND_TOPIC = "/motion_control/right_gripper_command"
+RIGHT_STATE_TOPIC = "/motion_control/right_gripper_state"
 
 
 class Dex1GripperNode(Node):
@@ -34,6 +43,9 @@ class Dex1GripperNode(Node):
         self.declare_parameter("serial_ports", Parameter.Type.STRING_ARRAY)
         self.declare_parameter("network_interface", "")
         self.declare_parameter("cmd_topic_name", "/motion_control/gripper_command")
+        legacy_enabled = self.declare_parameter(
+            "enable_legacy_command", False, descriptor=ParameterDescriptor(read_only=True)
+        ).value
         self.declare_parameter("state_topic_name", "/motion_control/gripper_state")
         self.declare_parameter("pos_close_rad", 0.02)
         self.declare_parameter("pos_open_rad", 5.0)
@@ -76,6 +88,18 @@ class Dex1GripperNode(Node):
         self._monotonic_clock = clock or time.monotonic
         self._last_error_log = 0.0
         self._session = None
+        self._feedback_epochs = {}
+
+        cmd_topic = str(self.get_parameter("cmd_topic_name").value)
+        state_topic = str(self.get_parameter("state_topic_name").value)
+        topics = [
+            TARGET_TOPIC, LEFT_COMMAND_TOPIC, RIGHT_COMMAND_TOPIC,
+            state_topic, FEEDBACK_TOPIC, LEFT_STATE_TOPIC, RIGHT_STATE_TOPIC,
+        ]
+        if legacy_enabled:
+            topics.append(cmd_topic)
+        if len({self.resolve_topic_name(topic) for topic in topics}) != len(topics):
+            raise ValueError("夹爪共用、左右侧和兼容话题必须使用不同名称")
 
         raw_speed = self.get_parameter("max_speed_rad_s").value
         self._controller = GripperControl(
@@ -103,17 +127,24 @@ class Dex1GripperNode(Node):
         self._apply_feedback(feedback_by_side, port_errors, self._last_tick)
 
         self.add_on_set_parameters_callback(self._on_set_parameters)
-        self._subscription = self.create_subscription(
-            Float32,
-            str(self.get_parameter("cmd_topic_name").value),
-            self._on_command,
-            10,
-        )
+        if legacy_enabled:
+            self.get_logger().warn("已启用 Float32 兼容命令，无法校验断线前发送的延迟消息")
+            self.create_subscription(Float32, cmd_topic, self._on_command, 1)
         self._state_publisher = self.create_publisher(
             Float32,
-            str(self.get_parameter("state_topic_name").value),
+            state_topic,
             10,
         )
+        self.create_subscription(Dex1Opening, TARGET_TOPIC, partial(self._on_scoped_command, None), 1)
+        self._feedback_publisher = self.create_publisher(Dex1Opening, FEEDBACK_TOPIC, 10)
+        self._side_publishers = {}
+        for side, command, state in (
+            ("left", LEFT_COMMAND_TOPIC, LEFT_STATE_TOPIC),
+            ("right", RIGHT_COMMAND_TOPIC, RIGHT_STATE_TOPIC),
+        ):
+            if side in self._controller.sides:
+                self.create_subscription(Dex1Opening, command, partial(self._on_scoped_command, side), 1)
+                self._side_publishers[side] = self.create_publisher(Dex1Opening, state, 10)
         self._timer = self.create_timer(self._period, self._control_loop)
         assignments = ", ".join(
             f"{side}={port}" for side, port in sorted(self._session.port_assignments.items())
@@ -143,24 +174,53 @@ class Dex1GripperNode(Node):
             self.get_logger().info(f"夹爪双向速度上限已更新为 {pending_speed} rad/s")
         return SetParametersResult(successful=True)
 
+    def _on_scoped_command(self, side: Optional[str], message: Dex1Opening) -> None:
+        self._apply_target(message.opening, side, (message.left_feedback_epoch, message.right_feedback_epoch))
+
     def _on_command(self, message: Float32) -> None:
-        """忽略越界及 NaN/Inf 指令，保持最后一个有效目标。"""
-        if not self._controller.set_target(float(message.data)):
+        self._apply_target(message.data, None, None)
+
+    def _apply_target(self, ratio, side, epochs):
+        """接收命令时核对串口反馈，避免为失联侧排队。"""
+        if not 0.0 <= ratio <= 1.0:
             self.get_logger().warn("忽略非法夹爪开度，要求有限值且位于 [0, 1]")
+            return
+        if self._session is None:
+            return
+        feedback, port_errors = self._session.read_feedback()
+        now = self._monotonic_clock()
+        if not self._apply_feedback(feedback, port_errors, now):
+            return
+        if epochs is not None and (not any(epochs) or epochs != self._current_epochs(now, side)):
+            return
+        self._controller.set_target(ratio, side=side, now=now)
+
+    def _current_epochs(self, now, side):
+        return tuple(
+            self._feedback_epochs[motor]
+            if side in (None, motor) and self._controller.has_fresh_feedback(motor, now) else 0
+            for motor in ("left", "right")
+        )
+
+    def _opening_message(self, ratio, now, side=None):
+        left, right = self._current_epochs(now, side)
+        return Dex1Opening(opening=float(ratio), left_feedback_epoch=left, right_feedback_epoch=right)
 
     def _apply_feedback(self, feedback_by_side, port_errors, now: float) -> bool:
         """将已读取的反馈快照同步到控制器；遇到致命串口错误时返回 False。"""
-        for side, fb in feedback_by_side.items():
-            if fb.valid:
-                self._controller.update_feedback(side, fb.position, min(fb.timestamp_s, now))
-                if not self._controller._fresh(side, now):
-                    self._session.clear_target(side)
-            else:
-                self._controller.invalidate_feedback(side)
-                self._session.clear_target(side)
-                if fb.fault_reason and now - self._last_error_log > 2.0:
-                    self.get_logger().error(f"{side} 侧电机反馈异常: {fb.fault_reason}")
-                    self._last_error_log = now
+        for side in self._controller.sides:
+            fb = feedback_by_side.get(side)
+            if fb is not None and fb.valid and fb.epoch > 0:
+                if self._feedback_epochs.get(side) != fb.epoch:
+                    self._controller.invalidate_feedback(side)
+                self._feedback_epochs[side] = fb.epoch
+                if self._controller.update_feedback(side, fb.position, fb.timestamp_s, now=now):
+                    continue
+            self._controller.invalidate_feedback(side)
+            self._session.clear_target(side)
+            if fb is not None and fb.fault_reason and now - self._last_error_log > 2.0:
+                self.get_logger().error(f"{side} 侧电机反馈异常: {fb.fault_reason}")
+                self._last_error_log = now
 
         if port_errors:
             for err in port_errors:
@@ -185,11 +245,16 @@ class Dex1GripperNode(Node):
             return
 
         for side, position in self._controller.next_commands(now, dt).items():
-            self._session.set_target(side, position)
+            self._session.set_target(side, position, feedback_epoch=self._feedback_epochs[side])
 
         ratio = self._controller.current_ratio(now)
         if ratio is not None:
             self._state_publisher.publish(Float32(data=float(ratio)))
+            self._feedback_publisher.publish(self._opening_message(ratio, now))
+        for side, publisher in self._side_publishers.items():
+            side_ratio = self._controller.current_ratio(now, side=side)
+            if side_ratio is not None:
+                publisher.publish(self._opening_message(side_ratio, now, side=side))
 
     def _close_session_and_report(self) -> None:
         """关闭串口会话并报告任何未能确认制动的电机及原因。"""

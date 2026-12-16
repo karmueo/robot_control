@@ -424,19 +424,26 @@ def test_faults_stale_target_disconnect_and_unconfirmed_brake_reason(tmp_path):
             wake_sleep_us=0,
         )
         try:
-            session.set_target("left", 1.5)
+            initial_epoch = session.read_feedback()[0]["left"].epoch
+            session.set_target("left", 1.5, feedback_epoch=initial_epoch)
             assert _wait_until(
                 lambda: session.read_feedback()[0]["left"].mode == 1
             )
 
             # 1) 目标停止刷新超过 0.05 s -> 自动停止重发 FOC 并退回 BRAKE
             assert _wait_until(
-                lambda: session.read_feedback()[0]["left"].mode == 0,
+                lambda: (fb := session.read_feedback()[0]["left"]).mode == 0 and fb.valid,
                 timeout_s=0.5,
             )
+            recovered_epoch = session.read_feedback()[0]["left"].epoch
+            assert recovered_epoch != initial_epoch
+            mark = len(transport.records)
+            session.set_target("left", 1.6, feedback_epoch=initial_epoch)
+            assert _wait_until(lambda: len(transport.records) >= mark + 5)
+            assert all(frame["mode"] == 0 for frame in transport.records[mark:])
 
             # 2) 重新下发进入 FOC，然后注入错误 ID -> 停止发 FOC，异常包不作为有效反馈，尝试制动
-            session.set_target("left", 1.6)
+            session.set_target("left", 1.6, feedback_epoch=recovered_epoch)
             assert _wait_until(lambda: session.read_feedback()[0]["left"].mode == 1)
             motor.override_reply_id = 0
             motor.override_reply_q = 999.0

@@ -4,12 +4,12 @@
 
 ## 首次准备与构建
 
-在独立工作区根目录运行：
+在同时包含 `unitree_gripper` 和 `rm_ros_interfaces` 的工作区根目录运行以下命令，构建夹爪及其消息依赖。
 
 ```bash
 ./src/unitree_gripper/setup_gripper_env.sh
 source /opt/ros/humble/setup.bash
-/usr/bin/python3 -m colcon build --symlink-install --packages-select unitree_gripper
+/usr/bin/python3 -m colcon build --packages-up-to unitree_gripper
 ```
 
 准备脚本会使用系统 Python，验证 `g++`、`python3-dev`、`libserialport-dev` / `libserialport.so.0` 与随包提供的 `libUnitreeMotorSDK_Arm64.so` 及头文件，无需配置 `CYCLONEDDS_HOME` 或构建 CycloneDDS。访问串口通常需当前用户属于 `dialout` 组。
@@ -43,10 +43,18 @@ ros2 launch unitree_gripper gripper.launch.py config_file:=/path/to/gripper.yaml
 
 | ROS 接口 | 消息类型 | 含义 |
 | --- | --- | --- |
-| `/motion_control/gripper_command` | `std_msgs/msg/Float32` | 目标开度，`0.0` 全闭、`1.0` 全开 |
+| `/motion_control/gripper_command` | `std_msgs/msg/Float32` | 旧版目标开度，默认关闭，`0.0` 全闭、`1.0` 全开 |
 | `/motion_control/gripper_state` | `std_msgs/msg/Float32` | 来自在线电机的实际平均开度 |
+| `/motion_control/gripper_target` | `rm_ros_interfaces/msg/Dex1Opening` | 带反馈代次的目标开度，适用于当前有反馈的在线侧 |
+| `/motion_control/gripper_feedback` | `rm_ros_interfaces/msg/Dex1Opening` | 平均开度和各侧反馈代次 |
+| `/motion_control/left_gripper_command` | `rm_ros_interfaces/msg/Dex1Opening` | 仅控制左侧电机 ID `1` 的目标开度 |
+| `/motion_control/left_gripper_state` | `rm_ros_interfaces/msg/Dex1Opening` | 左侧电机 ID `1` 的实际开度和反馈代次 |
+| `/motion_control/right_gripper_command` | `rm_ros_interfaces/msg/Dex1Opening` | 仅控制右侧电机 ID `0` 的目标开度 |
+| `/motion_control/right_gripper_state` | `rm_ros_interfaces/msg/Dex1Opening` | 右侧电机 ID `0` 的实际开度和反馈代次 |
 
-节点以 50 Hz 计算限速轨迹，串口工作线程以 2 ms 为目标周期与电机通信。启动时只发布反馈，在收到第一条合法开度命令前不向运动位置推进；收到目标后从各在线侧实测位置开始运动。无反馈超过 0.5 秒的侧不再接收位置目标，全部失联时不发布状态；异常回包（错误 ID、非有限位置、异常模式或故障码）不会作为有效反馈。退出或收到 `SIGINT`/`SIGTERM` 时，节点对已进入位置控制的电机尝试制动后释放串口。
+节点以 50 Hz 计算限速轨迹，串口工作线程以 2 ms 为目标周期与电机通信。每侧专用话题仅在探测到对应电机时建立。`Dex1Opening` 目标须带上对应反馈话题的两个反馈代次，`0` 表示该侧不参与。每侧收到合法目标且有新鲜反馈后，从实测位置开始运动。反馈异常、反馈超时或控制目标刷新超时时，该侧丢弃目标并更换代次。恢复后须用最新反馈代次重新发送目标。全部失联时停止发布开度。退出或收到 `SIGINT`/`SIGTERM` 时，节点对已进入位置控制的电机尝试制动后释放串口。
+
+默认只接收带代次的目标。旧客户端可在 YAML 的 `ros__parameters` 下设置 `enable_legacy_command: true` 并重启节点。兼容订阅只保留最近一条消息，但 `Float32` 无法识别断线前发出、恢复后才送达的命令。需要拒绝此类命令时请保持默认设置。`gripper_state` 始终保留。
 
 另开终端，加载 ROS 2 Humble 和当前工作区后可检查开度反馈、下发开度目标并在运行中调整双向共用速度（`max_speed_rad_s`，输出端角速度上限，单位 `rad/s`，默认 `6.0`，合法范围 `(0, 27.0]`）：
 
@@ -56,7 +64,10 @@ source install/setup.bash
 ros2 topic hz /motion_control/gripper_state
 ros2 param get /dex1_gripper_node max_speed_rad_s
 ros2 param set /dex1_gripper_node max_speed_rad_s 2.0
-ros2 topic pub --once /motion_control/gripper_command std_msgs/msg/Float32 '{data: 0.5}'
+ros2 topic echo --once /motion_control/gripper_feedback
+# 将下面两个变量替换为刚收到的左右代次，离线侧填 0
+ros2 topic pub --once /motion_control/gripper_target rm_ros_interfaces/msg/Dex1Opening \
+  "{opening: 0.5, left_feedback_epoch: ${LEFT_EPOCH}, right_feedback_epoch: ${RIGHT_EPOCH}}"
 ```
 
 实机检查建议先设置低速（如 `2.0` rad/s），再依次发送 `0.5`、`0.0`、`1.0`，观察运动与状态反馈并在运动中切换速度验证双向调速及 `Ctrl+C` 退出制动。构建单元测试时可运行：

@@ -72,7 +72,7 @@ class GripperControl:
         self.max_speed_rad_s = float(max_speed_rad_s)
         self.max_hold_error_rad = float(max_hold_error_rad)
         self.feedback_timeout_s = float(feedback_timeout_s)
-        self.target_ratio = target_ratio
+        self.targets: Dict[str, float] = {} if target_ratio is None else dict.fromkeys(self.sides, float(target_ratio))
         self.actual_q: Dict[str, float] = {}
         self.cmd_q: Dict[str, float] = {}
         self.last_feedback: Dict[str, float] = {}
@@ -84,30 +84,42 @@ class GripperControl:
         self.max_speed_rad_s = float(max_speed_rad_s)
         return True
 
-    def set_target(self, ratio: float) -> bool:
-        """接受有限且位于 [0, 1] 的 ROS 命令。"""
+    def set_target(self, ratio: float, *, side: Optional[str] = None, now: Optional[float] = None) -> bool:
+        """更新指定侧或全部侧的开度。给定当前时间时，只接受有新鲜反馈的侧。"""
         if not math.isfinite(ratio) or not 0.0 <= ratio <= 1.0:
             return False
-        self.target_ratio = float(ratio)
-        return True
+        sides = self.sides if side is None else (side,)
+        accepted = [
+            motor for motor in sides
+            if motor in self.sides and (now is None or self.has_fresh_feedback(motor, now))
+        ]
+        self.targets.update(dict.fromkeys(accepted, float(ratio)))
+        return bool(accepted)
 
-    def update_feedback(self, side: str, position: float, now: float) -> bool:
+    def update_feedback(
+        self, side: str, position: float, timestamp: float, *, now: Optional[float] = None
+    ) -> bool:
         """记录真实电机位置；首帧或失联恢复时同步命令位置。"""
-        if side not in self.sides or not math.isfinite(position) or not math.isfinite(now):
+        if side not in self.sides or not math.isfinite(position) or not math.isfinite(timestamp):
             return False
-        if self.target_ratio is None or not self._fresh(side, now):
+        if now is not None and not 0.0 <= now - timestamp <= self.feedback_timeout_s:
+            return False
+        if side in self.last_feedback and not self.has_fresh_feedback(side, timestamp):
+            self.invalidate_feedback(side)
+        if side not in self.targets or side not in self.cmd_q:
             self.cmd_q[side] = float(position)
         self.actual_q[side] = float(position)
-        self.last_feedback[side] = float(now)
+        self.last_feedback[side] = float(timestamp)
         return True
 
     def invalidate_feedback(self, side: str) -> None:
-        """标记指定侧失联或反馈失效，恢复确认后从新实测位置重新同步。"""
+        """丢弃失联侧的反馈和运动目标，恢复后等待新目标。"""
+        self.targets.pop(side, None)
         self.last_feedback.pop(side, None)
         self.actual_q.pop(side, None)
         self.cmd_q.pop(side, None)
 
-    def _fresh(self, side: str, now: float) -> bool:
+    def has_fresh_feedback(self, side: str, now: float) -> bool:
         return (
             side in self.last_feedback
             and 0.0 <= now - self.last_feedback[side] <= self.feedback_timeout_s
@@ -117,16 +129,17 @@ class GripperControl:
         """只向有新鲜反馈的侧生成双向限速命令；dt 为单调时钟秒数。"""
         if not math.isfinite(dt) or dt <= 0:
             raise ValueError("控制周期必须大于零")
-        if self.target_ratio is None:
-            return {}
-        target_rad = ratio_to_rad(
-            self.target_ratio, self.pos_close, self.pos_open
-        )
         max_step = self.max_speed_rad_s * dt
         commands = {}
         for side in self.sides:
-            if not self._fresh(side, now):
+            if not self.has_fresh_feedback(side, now):
+                if side in self.last_feedback:
+                    self.invalidate_feedback(side)
                 continue
+            ratio = self.targets.get(side)
+            if ratio is None:
+                continue
+            target_rad = ratio_to_rad(ratio, self.pos_close, self.pos_open)
             actual = self.actual_q[side]
             current = self.cmd_q[side]
             diff = target_rad - current
@@ -140,10 +153,11 @@ class GripperControl:
             commands[side] = current
         return commands
 
-    def current_ratio(self, now: float) -> Optional[float]:
-        """返回在线电机的平均真实开度；全部失联时返回 None。"""
+    def current_ratio(self, now: float, *, side: Optional[str] = None) -> Optional[float]:
+        """返回指定侧的开度或全部在线侧的平均值。"""
+        sides = self.sides if side is None else (side,)
         ratios = [
             rad_to_ratio(self.actual_q[side], self.pos_close, self.pos_open)
-            for side in self.sides if self._fresh(side, now)
+            for side in sides if self.has_fresh_feedback(side, now)
         ]
         return sum(ratios) / len(ratios) if ratios else None

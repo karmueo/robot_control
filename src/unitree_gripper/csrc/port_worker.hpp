@@ -8,6 +8,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -61,6 +62,7 @@ struct ProbeResult {
 struct MotorSnapshot {
     int motor_id = -1;
     bool feedback_valid = false;
+    uint64_t feedback_epoch = 0;
     float position = 0.0f;
     float velocity = 0.0f;
     float torque = 0.0f;
@@ -204,6 +206,7 @@ public:
             slot.velocity = probed_motors[i].output_dq;
             slot.torque = probed_motors[i].output_tau;
             slot.feedback_ns = static_cast<int64_t>(probed_motors[i].timestamp_s * 1e9);
+            slot.feedback_epoch = static_cast<uint64_t>(monotonic_now_ns());
             slot.mode = brake_mode_;
             slots_.push_back(slot);
         }
@@ -226,16 +229,21 @@ public:
         worker_thread_ = std::thread(&PortWorker::run, this);
     }
 
-    void set_target(int motor_id, float output_q) {
+    void set_target(int motor_id, float output_q, std::optional<uint64_t> expected_epoch = std::nullopt) {
         if (!std::isfinite(output_q)) {
             return;
         }
         std::lock_guard<std::mutex> lock(state_mutex_);
         for (auto& slot : slots_) {
             if (slot.id == motor_id) {
+                const auto now = monotonic_now_ns();
+                if (expected_epoch && (slot.feedback_epoch != *expected_epoch || !slot.feedback_valid ||
+                                       now - slot.feedback_ns > feedback_timeout_ns_)) {
+                    return;
+                }
                 slot.target_output_q = output_q;
                 slot.has_target = true;
-                slot.target_updated_ns = monotonic_now_ns();
+                slot.target_updated_ns = now;
                 break;
             }
         }
@@ -261,6 +269,7 @@ public:
             MotorSnapshot m;
             m.motor_id = slot.id;
             m.feedback_valid = slot.feedback_valid;
+            m.feedback_epoch = slot.feedback_epoch;
             m.position = slot.position;
             m.velocity = slot.velocity;
             m.torque = slot.torque;
@@ -307,6 +316,7 @@ private:
         int id = -1;
         Phase phase = Phase::IDLE_BRAKED;
         bool feedback_valid = false;
+        uint64_t feedback_epoch = 0;
         float position = 0.0f;
         float velocity = 0.0f;
         float torque = 0.0f;
@@ -325,6 +335,28 @@ private:
         std::string fault_reason;
         std::string unconfirmed_brake_reason;
     };
+
+    static void invalidate_feedback(MotorSlot& slot) {
+        if (slot.feedback_valid) {
+            slot.feedback_epoch = static_cast<uint64_t>(monotonic_now_ns());
+        }
+        slot.feedback_valid = false;
+        slot.has_target = false;
+    }
+
+    void accept_feedback(MotorSlot& slot, const ExchangeReply& reply) {
+        const auto now = monotonic_now_ns();
+        if (slot.feedback_valid && now - slot.feedback_ns > feedback_timeout_ns_) {
+            invalidate_feedback(slot);
+        }
+        slot.feedback_valid = true;
+        slot.position = reply.q / gear_ratio_;
+        slot.velocity = reply.dq / gear_ratio_;
+        slot.torque = reply.tau * gear_ratio_;
+        slot.feedback_ns = now;
+        slot.mode = reply.mode;
+        slot.fault_reason.clear();
+    }
 
     void stop_no_gil_handling() {
         request_stop();
@@ -385,10 +417,10 @@ private:
                 std::string err = describe_abnormal_reply(reply, motor_id, brake_mode_);
                 if (err.empty()) {
                     std::lock_guard<std::mutex> lock(state_mutex_);
-                    slots_[index].position = reply.q / gear_ratio_;
-                    slots_[index].velocity = reply.dq / gear_ratio_;
-                    slots_[index].torque = reply.tau * gear_ratio_;
-                    slots_[index].feedback_ns = monotonic_now_ns();
+                    // 故障后的制动确认不能代替重新握手。
+                    if (slots_[index].feedback_valid) {
+                        accept_feedback(slots_[index], reply);
+                    }
                     slots_[index].mode = reply.mode;
                     slots_[index].entered_foc = false;
                     slots_[index].unconfirmed_brake_reason.clear();
@@ -450,11 +482,12 @@ private:
                     }
                     auto& slot = slots_[i];
                     motor_id = slot.id;
-                    if ((slot.phase == Phase::FOC_HOLD || slot.phase == Phase::ACTIVE_FOC) &&
-                        slot.has_target &&
-                        (monotonic_now_ns() - slot.target_updated_ns) > feedback_timeout_ns_) {
-                        slot.has_target = false;
-                        target_stale = true;
+                    const auto now = monotonic_now_ns();
+                    if (slot.has_target && (now - slot.target_updated_ns > feedback_timeout_ns_ ||
+                        now - slot.feedback_ns > feedback_timeout_ns_)) {
+                        // 在释放锁并等待制动回包前拒绝旧代次的并发写入。
+                        invalidate_feedback(slot);
+                        target_stale = slot.phase == Phase::FOC_HOLD || slot.phase == Phase::ACTIVE_FOC;
                     }
                     phase = slot.phase;
                     has_target = slot.has_target;
@@ -474,9 +507,6 @@ private:
                     std::lock_guard<std::mutex> lock(state_mutex_);
                     slots_[i].fault_reason = "控制目标刷新超时";
                     slots_[i].phase = braked ? Phase::IDLE_BRAKED : Phase::NEEDS_REHANDSHAKE;
-                    if (!braked) {
-                        slots_[i].feedback_valid = false;
-                    }
                     continue;
                 }
 
@@ -494,26 +524,17 @@ private:
                         try {
                             ExchangeReply reply = transport_->exchange(
                                 motor_id, brake_mode_, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1);
-                            if (reply.ok) {
-                                std::string err = describe_abnormal_reply(
-                                    reply, motor_id, brake_mode_);
-                                std::lock_guard<std::mutex> lock(state_mutex_);
-                                if (err.empty()) {
-                                    slots_[i].feedback_valid = true;
-                                    slots_[i].position = reply.q / gear_ratio_;
-                                    slots_[i].velocity = reply.dq / gear_ratio_;
-                                    slots_[i].torque = reply.tau * gear_ratio_;
-                                    slots_[i].feedback_ns = monotonic_now_ns();
-                                    slots_[i].mode = reply.mode;
-                                    slots_[i].fault_reason.clear();
-                                } else {
-                                    slots_[i].feedback_valid = false;
-                                    slots_[i].fault_reason = err;
-                                }
+                            const auto err = describe_abnormal_reply(reply, motor_id, brake_mode_);
+                            std::lock_guard<std::mutex> lock(state_mutex_);
+                            if (err.empty()) {
+                                accept_feedback(slots_[i], reply);
+                            } else {
+                                invalidate_feedback(slots_[i]);
+                                slots_[i].fault_reason = err;
                             }
                         } catch (const std::exception& exc) {
                             std::lock_guard<std::mutex> lock(state_mutex_);
-                            slots_[i].feedback_valid = false;
+                            invalidate_feedback(slots_[i]);
                             slots_[i].fault_reason = exc.what();
                             port_error_ = exc.what();
                             fatal_port_error = true;
@@ -537,13 +558,7 @@ private:
                         if (valid_base && reply.mode == foc_mode_) {
                             std::lock_guard<std::mutex> lock(state_mutex_);
                             auto& slot = slots_[i];
-                            slot.feedback_valid = true;
-                            slot.position = reply.q / gear_ratio_;
-                            slot.velocity = reply.dq / gear_ratio_;
-                            slot.torque = reply.tau * gear_ratio_;
-                            slot.feedback_ns = monotonic_now_ns();
-                            slot.mode = reply.mode;
-                            slot.fault_reason.clear();
+                            accept_feedback(slot, reply);
                             slot.phase = Phase::ACTIVE_FOC;
                         } else if (valid_base && reply.mode == brake_mode_ && hold_attempts + 1 < 3) {
                             std::lock_guard<std::mutex> lock(state_mutex_);
@@ -555,8 +570,7 @@ private:
                                 reply, motor_id, foc_mode_);
                             {
                                 std::lock_guard<std::mutex> lock(state_mutex_);
-                                slots_[i].feedback_valid = false;
-                                slots_[i].has_target = false;
+                                invalidate_feedback(slots_[i]);
                                 slots_[i].fault_reason =
                                     err.empty() ? "电机未进入位置控制模式" : err;
                             }
@@ -569,8 +583,7 @@ private:
                     } catch (const std::exception& exc) {
                         {
                             std::lock_guard<std::mutex> lock(state_mutex_);
-                            slots_[i].feedback_valid = false;
-                            slots_[i].has_target = false;
+                            invalidate_feedback(slots_[i]);
                             slots_[i].fault_reason = exc.what();
                             port_error_ = exc.what();
                         }
@@ -587,7 +600,7 @@ private:
                         std::lock_guard<std::mutex> lock(state_mutex_);
                         slots_[i].phase = braked ? Phase::IDLE_BRAKED : Phase::NEEDS_REHANDSHAKE;
                         if (!braked) {
-                            slots_[i].feedback_valid = false;
+                            invalidate_feedback(slots_[i]);
                             slots_[i].fault_reason = brake_err;
                         }
                         continue;
@@ -600,18 +613,11 @@ private:
                         if (err.empty()) {
                             std::lock_guard<std::mutex> lock(state_mutex_);
                             auto& slot = slots_[i];
-                            slot.feedback_valid = true;
-                            slot.position = reply.q / gear_ratio_;
-                            slot.velocity = reply.dq / gear_ratio_;
-                            slot.torque = reply.tau * gear_ratio_;
-                            slot.feedback_ns = monotonic_now_ns();
-                            slot.mode = reply.mode;
-                            slot.fault_reason.clear();
+                            accept_feedback(slot, reply);
                         } else {
                             {
                                 std::lock_guard<std::mutex> lock(state_mutex_);
-                                slots_[i].feedback_valid = false;
-                                slots_[i].has_target = false;
+                                invalidate_feedback(slots_[i]);
                                 slots_[i].fault_reason = err;
                             }
                             std::string brake_err;
@@ -623,8 +629,7 @@ private:
                     } catch (const std::exception& exc) {
                         {
                             std::lock_guard<std::mutex> lock(state_mutex_);
-                            slots_[i].feedback_valid = false;
-                            slots_[i].has_target = false;
+                            invalidate_feedback(slots_[i]);
                             slots_[i].fault_reason = exc.what();
                             port_error_ = exc.what();
                         }
@@ -642,16 +647,10 @@ private:
                         if (err.empty()) {
                             std::lock_guard<std::mutex> lock(state_mutex_);
                             auto& slot = slots_[i];
-                            slot.feedback_valid = true;
-                            slot.position = reply.q / gear_ratio_;
-                            slot.velocity = reply.dq / gear_ratio_;
-                            slot.torque = reply.tau * gear_ratio_;
-                            slot.feedback_ns = monotonic_now_ns();
-                            slot.mode = reply.mode;
+                            accept_feedback(slot, reply);
                             slot.entered_foc = false;
                             slot.has_target = false;
                             slot.wakeup_sent = false;
-                            slot.fault_reason.clear();
                             slot.unconfirmed_brake_reason.clear();
                             slot.phase = Phase::IDLE_BRAKED;
                         } else if (!reply.ok && !wakeup_sent) {
@@ -666,12 +665,12 @@ private:
                             }
                         } else if (reply.ok) {
                             std::lock_guard<std::mutex> lock(state_mutex_);
-                            slots_[i].feedback_valid = false;
+                            invalidate_feedback(slots_[i]);
                             slots_[i].fault_reason = err;
                         }
                     } catch (const std::exception& exc) {
                         std::lock_guard<std::mutex> lock(state_mutex_);
-                        slots_[i].feedback_valid = false;
+                        invalidate_feedback(slots_[i]);
                         slots_[i].fault_reason = exc.what();
                         port_error_ = exc.what();
                         fatal_port_error = true;
