@@ -1,4 +1,7 @@
-// 将 V4L2 采集的原生 JPEG 帧发布到 ROS 2。
+/**
+ * @file usb_camera_node.cpp
+ * @brief 发布带 V4L2 采集时间的原生 JPEG 和独立时间状态。
+ */
 #include <atomic>
 #include <chrono>
 #include <filesystem>
@@ -8,12 +11,14 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <time.h>
 #include <utility>
 
 #include <rcl_interfaces/msg/parameter_descriptor.hpp>
 #include <rclcpp/rclcpp.hpp>
 #include <sensor_msgs/msg/compressed_image.hpp>
 
+#include "usb_camera/capture_clock.hpp"
 #include "usb_camera/latest_frame_buffer.hpp"
 #include "usb_camera/v4l2_camera.hpp"
 
@@ -66,6 +71,7 @@ public:
       throw std::invalid_argument("publish_reliability must be reliable or best_effort");
     }
     publisher_ = create_publisher<sensor_msgs::msg::CompressedImage>("image_raw/compressed", qos);
+    timing_ = create_publisher<CaptureClock::Status>("timestamp_status", rclcpp::QoS(20).reliable());
     camera_ = std::make_unique<V4l2Camera>(
       config, &UsbCameraNode::receive_frame, this,
       [this](const std::string & message) {RCLCPP_WARN(get_logger(), "%s", message.c_str());});
@@ -97,15 +103,30 @@ public:
   }
 
 private:
-  /** @brief 在驱动缓冲区重新入队前复制有效字节，并用 ROS 时钟打戳。 */
-  static void receive_frame(const uint8_t * data, size_t size, void * context)
+  /**
+   * @brief 在取帧线程映射时间，独立报告异常，防止异常被最新帧缓存覆盖。
+   * @param data 内核映射的原生 JPEG。
+   * @param buffer 本次出队的时间、标志和有效字节数。
+   * @param context 持有采集线程的相机节点。
+   */
+  static void receive_frame(const uint8_t * data, const v4l2_buffer & buffer, void * context)
   {
-    auto & node = *static_cast<UsbCameraNode *>(context);
-    sensor_msgs::msg::CompressedImage message;
-    message.header.stamp = node.now();
+    auto & node = *static_cast<UsbCameraNode *>(context);  // 采集线程所属节点。
+    timespec mono{};  // 与 V4L2 使用同一单调时钟。
+    const bool ok = clock_gettime(CLOCK_MONOTONIC, &mono) == 0;  // 读取失败时拒收本帧。
+    const auto ros_ns = node.now().nanoseconds();  // 与单调时钟相邻采样。
+    const auto status = node.clock_.map(buffer, ok ? mono.tv_sec * 1'000'000'000LL + mono.tv_nsec : 0,
+      node.get_clock()->ros_time_is_active() ? 0 : ros_ns);  // 仿真时间不参与实机映射。
+    node.timing_->publish(status);
+    if (!status.valid) {
+      RCLCPP_WARN_THROTTLE(node.get_logger(), *node.get_clock(), 2000, "%s", status.reason.c_str());
+      return;
+    }
+    sensor_msgs::msg::CompressedImage message;  // 仅传递一次 JPEG，发布线程不再打戳。
+    message.header.stamp = status.stamp;
     message.header.frame_id = node.frame_id_;
     message.format = "jpeg";
-    message.data.assign(data, data + size);
+    message.data.assign(data, data + buffer.bytesused);
     node.frames_.push(std::move(message));
   }
 
@@ -128,6 +149,8 @@ private:
     }
   }
 
+  CaptureClock clock_;  ///< 只由取帧线程更新。
+  rclcpp::Publisher<CaptureClock::Status>::SharedPtr timing_;  ///< 时间状态可靠发布端。
   std::string frame_id_;
   rclcpp::Publisher<sensor_msgs::msg::CompressedImage>::SharedPtr publisher_;
   LatestFrameBuffer<sensor_msgs::msg::CompressedImage> frames_;

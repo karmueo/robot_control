@@ -1,5 +1,8 @@
 // Copyright 2026 karmueo
-// 模拟内核队列以验证实际采集线程的恢复、退出及资源释放。
+/**
+ * @file test_v4l2_camera.cpp
+ * @brief 模拟内核队列验证时间映射、采集恢复、退出及资源释放。
+ */
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -11,6 +14,7 @@
 
 #include <gtest/gtest.h>
 
+#include "usb_camera/capture_clock.hpp"
 #include "usb_camera/v4l2_camera.hpp"
 
 namespace
@@ -104,6 +108,7 @@ public:
         buffer->index = 0;
         buffer->bytesused = kJpeg.size();
         buffer->flags = current_.flags;
+        buffer->timestamp = {2, 123456};  // 便于检查内核微秒值是否传到回调。
         break;
       }
       case VIDIOC_QBUF:
@@ -156,10 +161,13 @@ struct Frames
 {
   std::atomic<int> count{0};
   std::atomic<bool> valid{true};
-  static void receive(const uint8_t * data, size_t size, void * context)
+  /** @brief 核对出队回调中的原始时间、有效字节数和图像数据。 */
+  static void receive(const uint8_t * data, const v4l2_buffer & buffer, void * context)
   {
     auto & frames = *static_cast<Frames *>(context);
-    if (size != kJpeg.size() || !std::equal(kJpeg.begin(), kJpeg.end(), data)) {
+    if (buffer.timestamp.tv_sec != 2 || buffer.timestamp.tv_usec != 123456 ||
+      buffer.bytesused != kJpeg.size() || !std::equal(kJpeg.begin(), kJpeg.end(), data))
+    {
       frames.valid = false;
     }
     ++frames.count;
@@ -183,6 +191,57 @@ bool wait_until(Predicate predicate)
     std::this_thread::sleep_for(1ms);
   }
   return predicate();
+}
+
+/** @brief 不同出队延迟下，两台相机的相同内核时间映射到同一 ROS 时刻。 */
+TEST(CaptureClock, RemovesDequeueDelay)
+{
+  v4l2_buffer buffer{};  // 同一采集时刻。
+  buffer.flags = V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC;
+  buffer.timestamp = {2, 123456};
+  usb_camera::CaptureClock wrist, workspace;  // 两路独立时钟状态。
+  const auto a = wrist.map(buffer, 2'130'000'000, 102'130'000'000);  // 短延迟。
+  const auto b = workspace.map(buffer, 2'190'000'000, 102'190'000'000);  // 长延迟。
+  EXPECT_TRUE(a.valid && b.valid);
+  EXPECT_EQ(a.source, a.SOURCE_EOF);
+  EXPECT_EQ(a.stamp, b.stamp);
+  EXPECT_EQ(a.stamp.sec, 102);
+  EXPECT_EQ(a.stamp.nanosec, 123456000u);
+}
+
+/** @brief 无效时钟、非法取戳位置、时间跳变均不回退到当前时间，恢复后可继续。 */
+TEST(CaptureClock, RejectsBadTimestampsAndRecovers)
+{
+  usb_camera::CaptureClock clock;  // 同一设备连续取帧。
+  v4l2_buffer buffer{};  // 预设错误时间及标志。
+  const auto read = [&]() {return clock.map(buffer, 4'000'000'000, 104'000'000'000);};  // 出队时刻。
+  buffer.timestamp = {1, 0};
+  EXPECT_FALSE(read().valid);
+  buffer.flags = V4L2_BUF_FLAG_TIMESTAMP_COPY;
+  EXPECT_FALSE(read().valid);
+  buffer.flags = V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC | V4L2_BUF_FLAG_TSTAMP_SRC_MASK;
+  EXPECT_FALSE(read().valid);
+  buffer.flags = V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC;
+  for (auto time : {timeval{0, 0}, timeval{4, 1}, timeval{1, -1}, timeval{1, 1000000}}) {
+    buffer.timestamp = time;
+    const auto invalid = read();  // 无效时没有备用采集时间。
+    EXPECT_FALSE(invalid.valid);
+    EXPECT_EQ(invalid.stamp.sec, 0);
+    EXPECT_FALSE(invalid.reason.empty());
+  }
+  buffer.timestamp = {2, 0};
+  ASSERT_TRUE(read().valid);
+  EXPECT_FALSE(read().valid);
+  buffer.timestamp = {1, 0};
+  EXPECT_FALSE(read().valid);
+  buffer.timestamp = {3, 0};
+  EXPECT_FALSE(clock.map(buffer, 4'000'000'000, 102'000'000'000).valid);
+  buffer.flags |= V4L2_BUF_FLAG_TSTAMP_SRC_SOE;
+  EXPECT_FALSE(read().valid);
+  buffer.timestamp.tv_usec = 10;
+  const auto recovered = read();  // 新取戳位置稳定后的首个有效时间。
+  EXPECT_TRUE(recovered.valid);
+  EXPECT_EQ(recovered.source, recovered.SOURCE_SOE);
 }
 
 TEST(V4l2Capture, RestartsPollErrorAndReleasesOldMappingsBeforeReopen)

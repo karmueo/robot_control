@@ -6,6 +6,7 @@
 #define USB_CAMERA_V4L2_CAMERA_HPP_
 
 #include <fcntl.h>
+#include <linux/videodev2.h>
 #include <memory>
 #include <functional>
 #include <poll.h>
@@ -47,7 +48,8 @@ public:
 class V4l2Camera
 {
 public:
-  using FrameCallback = void (*)(const uint8_t *, size_t, void *);
+  /// 回调期间可借用图像和内核出队元数据，缓冲重新入队前必须完成复制。
+  using FrameCallback = void (*)(const uint8_t *, const v4l2_buffer &, void *);
   using RecoveryCallback = std::function<void(const std::string &)>;
 
   /** @brief 严格协商设备模式并启动线程；帧回调须在返回前复制数据。 */

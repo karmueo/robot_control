@@ -59,8 +59,6 @@ std::runtime_error system_error(const std::string & action)
 struct V4l2Camera::Impl
 {
 public:
-  using FrameCallback = void (*)(const uint8_t *, size_t, void *);
-
   /** @brief 打开设备、严格协商采集模式并启动读帧线程。 */
   Impl(
     const CameraConfiguration & config, FrameCallback callback, void * user_data,
@@ -347,7 +345,7 @@ private:
     if (valid && running_.load()) {
       callback_(
         static_cast<const uint8_t *>(buffers_[buffer.index].address),
-        buffer.bytesused, user_data_);
+        buffer, user_data_);
       last_valid_frame_ = std::chrono::steady_clock::now();
       if (consecutive_restarts_ != 0 && recovery_callback_) {
         recovery_callback_(device_path_ + ": V4L2 capture recovered; valid frame received");

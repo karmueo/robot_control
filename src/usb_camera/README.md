@@ -82,7 +82,10 @@ ros2 launch \
 
 | ROS 2 话题 | 消息类型 | 发布内容 |
 | --- | --- | --- |
-| `/usb_camera/image_raw/compressed` | `sensor_msgs/msg/CompressedImage` | `format` 为 `jpeg`，`data` 为相机帧的原始 JPEG 字节。`header.stamp` 取收到帧时的 ROS 时间，`header.frame_id` 取自 `frame_id`。 |
+| `/usb_camera/image_raw/compressed` | `sensor_msgs/msg/CompressedImage` | `format` 为 `jpeg`，`data` 为相机帧的原始 JPEG 字节。`header.stamp` 取 V4L2 采集时刻映射后的 ROS 时间，`header.frame_id` 取自 `frame_id`。 |
+| `/usb_camera/timestamp_status` | `usb_camera/msg/TimestampStatus` | 可靠发布每次取帧的时间状态，包含 `stamp`、`source`、`valid` 和 `reason`。 |
+
+两路话题均相对于节点命名空间。实机采集使用同一主机的 CLOCK_MONOTONIC，按出队时的 ROS 系统时间减去帧龄得到采集时间。仅支持单调时间戳和已知取戳位置（EOF 帧结束或 SOE 曝光开始），请关闭仿真时钟。有效状态与图像按相同的采集时间关联。发布队列覆盖旧图像时可能只收到状态。时间无效、倒退或来源切换时只发无效状态，时间为零，驱动继续采集。硬件断开和无帧超时仍按原有机制处理。
 
 随包配置以 `1920×1080@30` 采集。发布端 QoS 默认为 Reliable，持久性为 Volatile，历史策略为 Keep Last，深度为 20。[默认 YAML](config/usb_camera.yaml) · [发布实现](src/usb_camera_node.cpp)
 
