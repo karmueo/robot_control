@@ -13,10 +13,9 @@ from launch.utilities import perform_substitutions, visit_all_entities_and_colle
 
 
 LAUNCH_FILE = Path(__file__).resolve().parents[1] / "launch/rm75_dex1.launch.py"
-WORKSPACE_ROOT = LAUNCH_FILE.parents[3]
 
 
-def first_device_command(monkeypatch, config):
+def first_device_command(monkeypatch, **launch_configs):
     class ProcessReached(Exception):
         pass
 
@@ -25,7 +24,7 @@ def first_device_command(monkeypatch, config):
 
     monkeypatch.setattr(ExecuteProcess, "execute", intercept)
     context = LaunchContext()
-    context.launch_configurations.update(arm_config=str(config))
+    context.launch_configurations.update(launch_configs)
     description = runpy.run_path(str(LAUNCH_FILE))["generate_launch_description"]()
     with pytest.raises(ProcessReached) as started:
         visit_all_entities_and_collect_futures(description, context)
@@ -59,7 +58,7 @@ def test_invalid_arm_config_stops_launch_before_first_device(monkeypatch, tmp_pa
     if name == "directory.yaml":
         config.mkdir()
     with pytest.raises(RuntimeError, match=str(config)):
-        first_device_command(monkeypatch, config)
+        first_device_command(monkeypatch, arm_config=str(config))
 
 
 @pytest.mark.parametrize("settings", [
@@ -73,20 +72,20 @@ def test_invalid_arm_yaml_stops_before_first_device(monkeypatch, tmp_path, setti
     config = tmp_path / "mistyped.yaml"
     config.write_text(settings)
     with pytest.raises(RuntimeError, match=str(config)):
-        first_device_command(monkeypatch, config)
+        first_device_command(monkeypatch, arm_config=str(config))
 
 
 @pytest.mark.parametrize("node", ["/rm_driver", "/**", "/**/rm_driver"])
 def test_matching_arm_yaml_reaches_driver(monkeypatch, tmp_path, node):
     config = tmp_path / "matched.yaml"
     config.write_text(f"{node}:\n  ros__parameters:\n    arm_ip: 192.0.2.1\n")
-    assert Path(first_device_command(monkeypatch, config)[0]).name == "rm_driver"
+    assert Path(first_device_command(monkeypatch, arm_config=str(config))[0]).name == "rm_driver"
 
 
 def test_driver_receives_explicit_arm_config(monkeypatch, tmp_path):
     config = tmp_path / "现场 RM75.yaml"
     config.write_text("rm_driver:\n  ros__parameters:\n    arm_ip: 192.0.2.1\n")
-    command = first_device_command(monkeypatch, config)
+    command = first_device_command(monkeypatch, arm_config=str(config))
     assert Path(command[0]).name == "rm_driver"
     assert command[command.index("--params-file") + 1] == str(config)
 
@@ -156,15 +155,15 @@ def test_hardware_launch_forwards_default_and_explicit_gripper_config(monkeypatc
 ])
 def test_hardware_launch_selects_usb_camera(monkeypatch, tmp_path, enable_camera, explicit_config):
     """验证相机配置转发和机械臂启动时的围栏使能。"""
-    monkeypatch.chdir(WORKSPACE_ROOT)
+    monkeypatch.chdir(tmp_path)
     monkeypatch.delenv("RM_DRIVER_ENABLE_ELECTRONIC_FENCE_ON_STARTUP", raising=False)
-    camera_config = Path("src/usb_camera/config/usb_camera.yaml")
+    camera_config = Path(get_package_share_directory("usb_camera")) / "config/usb_camera.yaml"
     launch_configs = {"enable_usb_camera": enable_camera}
     if explicit_config:
         explicit_path = tmp_path / "现场 相机.yaml"
         if enable_camera == "true":
             explicit_path.write_bytes(camera_config.read_bytes())
-        launch_configs["camera_config"] = str(explicit_path)
+        launch_configs["camera_config"] = explicit_path.name
         camera_config = explicit_path
 
     master, slave = pty.openpty()
@@ -192,6 +191,15 @@ def test_hardware_launch_selects_usb_camera(monkeypatch, tmp_path, enable_camera
     finally:
         os.close(master)
         os.close(slave)
+
+
+@pytest.mark.parametrize("name", ["absent.yaml", "directory.yaml"])
+def test_invalid_camera_config_stops_launch_before_first_device(monkeypatch, tmp_path, name):
+    config = tmp_path / name
+    if name == "directory.yaml":
+        config.mkdir()
+    with pytest.raises(ValueError, match=str(config)):
+        first_device_command(monkeypatch, enable_usb_camera="true", camera_config=str(config))
 
 
 @pytest.mark.parametrize(("exiting_node", "expected"), [
@@ -228,7 +236,7 @@ def test_device_exit_shuts_down_group(monkeypatch, tmp_path, exiting_node, expec
         service = LaunchService()
         service.context.launch_configurations["gripper_config_file"] = str(config)
         if exiting_node == "usb_camera_node":
-            monkeypatch.chdir(WORKSPACE_ROOT)
+            monkeypatch.chdir(tmp_path)
             service.context.launch_configurations["enable_usb_camera"] = "true"
         devices = runpy.run_path(str(LAUNCH_FILE))["generate_launch_description"]()
         service.include_launch_description(LaunchDescription([

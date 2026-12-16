@@ -13,13 +13,38 @@ from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import SetParameter
 
 
-def _include_usb_camera(_context):
-    """在开启相机时启动相机包，并转发指定的配置文件。"""
-    camera_share = Path(get_package_share_directory("usb_camera"))
-    return [IncludeLaunchDescription(
-        PythonLaunchDescriptionSource(str(camera_share / "launch/usb_camera.launch.py")),
-        launch_arguments={"config": LaunchConfiguration("camera_config")}.items(),
-    )]
+def _launch_devices(context, driver_share, gripper_share):
+    """先校验可选相机的配置路径，再加载各设备的启动文件。"""
+    camera_actions = []
+    if IfCondition(LaunchConfiguration("enable_usb_camera")).evaluate(context):
+        camera_share = Path(get_package_share_directory("usb_camera"))
+        override = LaunchConfiguration("camera_config").perform(context)
+        config = Path(override) if override else camera_share / "config/usb_camera.yaml"
+        if not config.is_file():
+            raise ValueError(f"相机参数文件不存在: {config}")
+        camera_actions.append(GroupAction([
+            IncludeLaunchDescription(
+                PythonLaunchDescriptionSource(str(camera_share / "launch/usb_camera.launch.py")),
+                launch_arguments={"config": str(config)}.items(),
+            ),
+        ]))
+
+    return [
+        GroupAction([
+            SetParameter(name="enable_robot_control_services", value=True),
+            SetEnvironmentVariable("RM_DRIVER_ENABLE_ELECTRONIC_FENCE_ON_STARTUP", "true"),
+            IncludeLaunchDescription(PythonLaunchDescriptionSource(
+                str(driver_share / "launch/rm_75_driver.launch.py")),
+                launch_arguments={"arm_config": LaunchConfiguration("arm_config")}.items()),
+        ]),
+        IncludeLaunchDescription(PythonLaunchDescriptionSource(
+            str(gripper_share / "launch/gripper.launch.py")),
+            launch_arguments={
+                "config_file": LaunchConfiguration("gripper_config_file"),
+                "network_interface": LaunchConfiguration("gripper_network_interface"),
+            }.items()),
+        *camera_actions,
+    ]
 
 
 def generate_launch_description():
@@ -35,23 +60,7 @@ def generate_launch_description():
                               description="已弃用：保留用于兼容旧启动命令，不参与串口选择"),
         DeclareLaunchArgument("enable_usb_camera", default_value="false", choices=["true", "false"],
                               description="开启末端 USB 相机"),
-        DeclareLaunchArgument("camera_config", default_value="src/usb_camera/config/usb_camera.yaml",
-                              description="末端 USB 相机参数 YAML 文件"),
-        GroupAction([
-            SetParameter(name="enable_robot_control_services", value=True),
-            SetEnvironmentVariable("RM_DRIVER_ENABLE_ELECTRONIC_FENCE_ON_STARTUP", "true"),
-            IncludeLaunchDescription(PythonLaunchDescriptionSource(
-                str(driver_share / "launch/rm_75_driver.launch.py")),
-                launch_arguments={"arm_config": LaunchConfiguration("arm_config")}.items()),
-        ]),
-        IncludeLaunchDescription(PythonLaunchDescriptionSource(
-            str(gripper_share / "launch/gripper.launch.py")),
-            launch_arguments={
-                "config_file": LaunchConfiguration("gripper_config_file"),
-                "network_interface": LaunchConfiguration("gripper_network_interface"),
-            }.items()),
-        GroupAction(
-            actions=[OpaqueFunction(function=_include_usb_camera)],
-            condition=IfCondition(LaunchConfiguration("enable_usb_camera")),
-        ),
+        DeclareLaunchArgument("camera_config", default_value="",
+                              description="末端 USB 相机参数 YAML 文件，留空使用相机包配置"),
+        OpaqueFunction(function=_launch_devices, args=[driver_share, gripper_share]),
     ])
