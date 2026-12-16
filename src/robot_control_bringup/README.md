@@ -20,15 +20,15 @@ colcon build \
 
 ## 2 一键启动
 
-确认主机能访问机械臂控制器，当前用户可读写夹爪串口。启动前先关闭占用同一串口的夹爪节点和旧版服务 `dex1_1_gripper_server`。核对以下配置，默认值与现场一致时即可直接启动。[机械臂默认配置](../rm_driver/config/rm_75_config.yaml) · [夹爪默认配置](../unitree_gripper/config/gripper.yaml)
+确认主机能访问机械臂控制器，且控制器能向 `udp_ip` 指定的主机地址发送状态反馈。确认当前用户可读写夹爪串口。启动前先关闭占用同一串口的夹爪节点和旧版服务 `dex1_1_gripper_server`。核对以下配置，默认值与现场一致时即可直接启动。[机械臂默认配置](../rm_driver/config/rm_75_config.yaml) · [夹爪默认配置](../unitree_gripper/config/gripper.yaml)
 
 **表 2　机械臂与夹爪连接配置**
 
 | 支持的参数／配置项 | 参数作用 | 输入/输出 | 默认值/支持的值 |
 | --- | --- | --- | --- |
-| `arm_ip` | 机械臂控制器的 IP | 输入地址 | `192.168.1.18` |
+| `arm_ip` | 机械臂控制器的 IP | 输入地址 | `10.6.6.50` |
 | `tcp_port` | 控制器的 TCP 连接端口 | 输入端口号 | `8080` |
-| `udp_ip` | 主机接收机械臂状态反馈的 IP | 输入地址 | `192.168.1.100` |
+| `udp_ip` | 主机接收机械臂状态反馈的 IP | 输入地址 | `10.6.6.183` |
 | `udp_port` | 主机接收状态反馈的 UDP 端口 | 输入端口号 | `8089` |
 | `serial_ports` | 夹爪使用的本机串口 | 输入设备路径列表 | `[]` 表示自动发现；可填写实际的 `/dev/serial/by-id/…` 路径 |
 
@@ -51,7 +51,7 @@ ros2 launch \
   rm75_dex1.launch.py
 ```
 
-组合启动会启用控制器当前配置的长方体电子围栏，模式为墙内、整臂。请先在 `192.168.1.18` 示教端的「机械臂配置 → 电子围栏」应用现场边界。RM75 第三代控制器的规划和控制固件须为 V1.6.7 或以上。机械臂驱动会在开放运动接口前回读确认，围栏配置无效、使能失败或回读不一致时，组合启动会退出。[睿尔曼电子围栏设置](https://develop.realman-robotics.com/robot/teachingPendant/setting/#电子围栏) · [固件版本说明](https://develop.realman-robotics.com/robot/releaseNotes/releaseNotes/#v-1-6-7)
+组合启动会启用控制器当前配置的长方体电子围栏，模式为墙内、整臂。请先在 `10.6.6.50` 示教端的「机械臂配置 → 电子围栏」应用现场边界。RM75 第三代控制器的规划和控制固件须为 V1.6.7 或以上。机械臂驱动会在开放运动接口前回读确认，围栏配置无效、使能失败或回读不一致时，组合启动会退出。[睿尔曼电子围栏设置](https://develop.realman-robotics.com/robot/teachingPendant/setting/#电子围栏) · [固件版本说明](https://develop.realman-robotics.com/robot/releaseNotes/releaseNotes/#v-1-6-7)
 
 需要同时开启末端 USB 相机时，使用以下命令。相机默认使用 `4.2` 物理端口，以 `1920×1080@30` 采集，并在 `/usb_camera/image_raw/compressed` 发布 `sensor_msgs/msg/CompressedImage` 原生 JPEG。启动用户需有该视频节点的读写权限。[相机配置与使用说明](../usb_camera/README.md)
 

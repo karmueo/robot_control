@@ -54,7 +54,7 @@ Source code address:https://github.com/RealManRobot/ros2_rm_robot.git.
 ## 2. rm_driver package use
 ### 2.1 Basic use of the package
 First, after configuring the environment and completing the connection, we can directly start the node and control the robotic arm through the following command.
-The current control is based on the fact that we have not changed the IP of the robotic arm, which is still 192.168.1.18.
+The RM75 configuration in this workspace uses `10.6.6.50` for the arm controller. Set `udp_ip` to a host address that the controller can reach.
 rm@rm-desktop:~$ ros2 launch rm_driver rm_<arm_type>_driver.launch.py
 In practice, the above <arm_type> needs to be replaced by the actual model of the robotic arm. The available models of the robotic arm are 65, 63, eco65, eco63, eco62, gen72, 75, and rx75.
 The following screen will appear if the underlying driver is successfully started.
