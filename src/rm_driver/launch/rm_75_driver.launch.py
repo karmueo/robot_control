@@ -1,4 +1,24 @@
-"""使用指定配置启动 RM75 驱动。"""
+# Copyright (c) 2024 Shanghai Artificial Intelligence Laboratory
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL
+# THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+# THE SOFTWARE.
+
+"""使用指定配置启动 RM75 驱动."""
 
 import os
 import re
@@ -14,7 +34,7 @@ from launch_ros.actions import Node
 
 
 def _parameter_sections(section, path=""):
-    """遍历参数文件中的节点选择器，支持嵌套命名空间和 ROS 通配符。"""
+    """遍历参数文件中的节点选择器，支持嵌套命名空间和 ROS 通配符."""
     if not isinstance(section, dict):
         return
     wildcard = {"**": r"(?:/\w+)*", "*": r"/\w+"}
@@ -42,7 +62,8 @@ def _launch_arm(context):
     applied = [params for pattern, params in sections if re.fullmatch(pattern, node_name)]
     if not applied:
         raise RuntimeError(f"RM75 配置文件 {config} 缺少适用于 {node_name} 的 ros__parameters")
-    if any("arm_ip" in params for _, params in sections) and not any("arm_ip" in params for params in applied):
+    if (any("arm_ip" in params for _, params in sections) and
+            not any("arm_ip" in params for params in applied)):
         raise RuntimeError(f"RM75 配置文件 {config} 中的 arm_ip 未应用到 {node_name}")
     return [Node(package="rm_driver", executable="rm_driver", output="screen",
                  parameters=[str(config)], on_exit=Shutdown(reason="RM75 驱动已退出"))]

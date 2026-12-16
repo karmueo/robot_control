@@ -63,13 +63,19 @@ if(BUILD_TESTING)
     target_link_libraries(test_udp_feedback Threads::Threads)
   endif()
   find_package(ament_lint_auto REQUIRED)
-  # the following line skips the linter which checks for copyrights
-  # uncomment the line when a copyright and license is not present in all source files
-  #set(ament_cmake_copyright_FOUND TRUE)
-  # the following line skips cpplint (only works in a git repo)
-  # uncomment the line when this package is not in a git repo
-  #set(ament_cmake_cpplint_FOUND TRUE)
+  # Preserve the original notices and formatting of the bundled RealMan SDK.
+  # Keep cppcheck enabled for these headers and lint all driver-owned files.
+  set(rm_sdk_headers
+    include/rm_driver/rm_define.h
+    include/rm_driver/rm_interface.h
+    include/rm_driver/rm_interface_global.h
+    include/rm_driver/rm_service.h
+    include/rm_driver/rm_version.h)
+  set(ament_cmake_cpplint_ADDITIONAL_EXCLUDE ${rm_sdk_headers})
+  set(ament_cmake_uncrustify_ADDITIONAL_EXCLUDE ${rm_sdk_headers})
+  list(APPEND AMENT_LINT_AUTO_EXCLUDE ament_cmake_copyright)
   ament_lint_auto_find_test_dependencies()
+  ament_copyright(EXCLUDE ${rm_sdk_headers})
 endif()
 add_executable(rm_driver src/rm_driver.cpp src/active_envelope.cpp)
 target_link_libraries(rm_driver ${RM_API_LIBRARY} PkgConfig::JSONCPP Boost::boost)
