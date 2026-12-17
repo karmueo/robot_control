@@ -22,6 +22,7 @@ src/
 │   ├── msg/
 │   └── srv/
 ├── robot_control_bringup/
+│   ├── config/
 │   ├── launch/
 │   └── test/
 ├── unitree_gripper/
@@ -44,9 +45,9 @@ src/
 | --- | --- |
 | [rm_driver](src/rm_driver) | 连接睿尔曼机械臂控制器，接收 ROS 2 运动指令并发布机械臂状态。 |
 | [rm_ros_interfaces](src/rm_ros_interfaces) | 定义机械臂驱动与上层节点通信使用的自定义消息（`msg/`）和服务（`srv/`）。 |
-| [robot_control_bringup](src/robot_control_bringup) | 通过 `rm75_dex1.launch.py` 一起启动 RM75 机械臂和 Dex1-1 夹爪，并向两个驱动传入各自的配置文件。 |
+| [robot_control_bringup](src/robot_control_bringup) | 通过 `rm75_dex1.launch.py` 一起启动 RM75 机械臂和 Dex1-1 夹爪，可按清单启动一台或多台 USB 相机。 |
 | [unitree_gripper](src/unitree_gripper) | 接收归一化开度指令，通过串口控制 Dex1-1 夹爪，并根据电机位置发布实际开度。 |
-| [usb_camera](src/usb_camera/README.md) | 通过 V4L2 采集 USB 相机的原生 JPEG，发布到 `/usb_camera/image_raw/compressed`。 |
+| [usb_camera](src/usb_camera/README.md) | 通过 V4L2 采集 USB 相机的原生 JPEG，独立启动时默认发布到 `/usb_camera/image_raw/compressed`。 |
 
 ## 3 第三方来源
 

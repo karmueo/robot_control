@@ -1,7 +1,7 @@
 <package format="3">
   <name>robot_control_bringup</name>
   <version>0.1.0</version>
-  <description>RM75、Dex1-1 和末端 USB 相机的组合启动。</description>
+  <description>RM75、Dex1-1 和多路 USB 相机的组合启动。</description>
   <maintainer email="maintainer@example.com">FastUMI Maintainer</maintainer>
   <license>MIT</license>
   <buildtool_depend>ament_cmake</buildtool_depend>
@@ -11,6 +11,7 @@
   <exec_depend>ament_index_python</exec_depend>
   <exec_depend>launch</exec_depend>
   <exec_depend>launch_ros</exec_depend>
+  <exec_depend>python3-yaml</exec_depend>
   <test_depend>ament_cmake_pytest</test_depend>
   <export><build_type>ament_cmake</build_type></export>
 </package>

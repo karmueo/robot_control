@@ -25,6 +25,7 @@ def _camera_node(context):
     config = Path(LaunchConfiguration("config").perform(context))
     if not config.is_file():
         raise ValueError(f"相机参数文件不存在: {config}")
+    namespace = LaunchConfiguration("namespace").perform(context)
     overrides = {}
     for name, (value_type, _) in _CAPTURE_ARGUMENTS.items():
         value = LaunchConfiguration(name)
@@ -33,19 +34,22 @@ def _camera_node(context):
     return [Node(
         package="usb_camera",
         executable="usb_camera_node",
+        namespace=namespace,
         output="screen",
         parameters=[str(config), overrides],
-        on_exit=Shutdown(reason="末端 USB 相机节点已退出"),
+        on_exit=Shutdown(reason=f"USB 相机节点已退出 {namespace}"),
     )]
 
 
 def generate_launch_description():
     """声明相机 YAML 路径和可逐项覆盖的采集参数。"""
     share = Path(get_package_share_directory("usb_camera"))
-    arguments = [DeclareLaunchArgument(
-        "config", default_value=str(share / "config" / "usb_camera.yaml"),
-        description="相机参数 YAML 文件",
-    )]
+    arguments = [
+        DeclareLaunchArgument("config", default_value=str(share / "config" / "usb_camera.yaml"),
+                              description="相机参数 YAML 文件"),
+        DeclareLaunchArgument("namespace", default_value="/usb_camera",
+                              description="相机节点和话题的命名空间"),
+    ]
     arguments.extend(
         DeclareLaunchArgument(name, default_value="", description=description)
         for name, (_, description) in _CAPTURE_ARGUMENTS.items()
