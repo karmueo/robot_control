@@ -9,8 +9,8 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 from unitree_gripper import _motor_sdk
 
 
-SIDE_BY_ID: Dict[int, str] = {0: "right", 1: "left"}
-ID_BY_SIDE: Dict[str, int] = {side: motor_id for motor_id, side in SIDE_BY_ID.items()}
+DEFAULT_RIGHT_MOTOR_ID = 0
+DEFAULT_LEFT_MOTOR_ID = 1
 DEFAULT_PORT_PATTERNS: Tuple[str, ...] = ("ttyUSB*", "ttyCH343USB*", "ttyACM*")
 
 
@@ -140,7 +140,16 @@ class SerialGripperSession:
         proc_root: Path = Path("/proc"),
         lock_ports: bool = True,
         transport_factory: Optional[Callable[[str], Any]] = None,
-    ):
+        *,
+        right_motor_id: int = DEFAULT_RIGHT_MOTOR_ID,
+        left_motor_id: int = DEFAULT_LEFT_MOTOR_ID,
+    ) -> None:
+        """先校验逻辑侧与物理 ID 的一一对应关系，再探测串口并启动会话。"""
+        if (type(right_motor_id) is not int or type(left_motor_id) is not int
+                or {right_motor_id, left_motor_id} != {0, 1}):
+            raise ValueError("right_motor_id 和 left_motor_id 必须分别为不同的整数 0、1")
+        # 同一会话的命令、反馈、异常和退出制动共用一份映射。
+        self._side_by_id = {right_motor_id: "right", left_motor_id: "left"}
         ensure_no_running_server(proc_root)
         candidates, explicit = resolve_serial_ports(serial_ports, dev_root=dev_root)
         factory = transport_factory or (lambda path: _motor_sdk.SdkTransport(path))
@@ -200,7 +209,7 @@ class SerialGripperSession:
                             if motor_id in self._port_by_motor_id:
                                 prev_port = self._port_by_motor_id[motor_id]
                                 raise RuntimeError(
-                                    f"电机 ID {motor_id}（{SIDE_BY_ID[motor_id]}）"
+                                    f"电机 ID {motor_id}（{self._side_by_id[motor_id]}）"
                                     f"在多个串口上重复应答: {prev_port}, {port_str}"
                                 )
                             self._port_by_motor_id[motor_id] = port_str
@@ -255,7 +264,7 @@ class SerialGripperSession:
                 staged.pop(0)
                 self._workers.append(worker)
                 for motor_id in motor_ids:
-                    self._side_routes[SIDE_BY_ID[motor_id]] = (worker, motor_id)
+                    self._side_routes[self._side_by_id[motor_id]] = (worker, motor_id)
 
             for worker in self._workers:
                 worker.start()
@@ -279,7 +288,7 @@ class SerialGripperSession:
     def port_assignments(self) -> Dict[str, str]:
         """返回各侧别对应的串口路径。"""
         return {
-            SIDE_BY_ID[motor_id]: port
+            self._side_by_id[motor_id]: port
             for motor_id, port in self._port_by_motor_id.items()
         }
 
@@ -309,7 +318,7 @@ class SerialGripperSession:
             if snap["port_error"]:
                 port_errors.append(f"{snap['port_name']}: {snap['port_error']}")
             for motor_id, info in snap["motors"].items():
-                side = SIDE_BY_ID.get(int(motor_id))
+                side = self._side_by_id.get(int(motor_id))
                 if side is None:
                     continue
                 feedback[side] = MotorFeedback(
@@ -345,6 +354,6 @@ class SerialGripperSession:
             for motor_id, info in snap.get("motors", {}).items():
                 reason = str(info.get("unconfirmed_brake_reason", ""))
                 if reason:
-                    side = SIDE_BY_ID.get(int(motor_id), f"id_{motor_id}")
+                    side = self._side_by_id.get(int(motor_id), f"id_{motor_id}")
                     unconfirmed[side] = reason
         return unconfirmed

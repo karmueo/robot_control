@@ -117,6 +117,17 @@ def _wait_until(predicate, timeout_s=1.0):
     return predicate()
 
 
+@pytest.mark.parametrize("right,left", [(1, 1), (0, 0), (-1, 0), (0, 2), (True, 0), (1, 0.0), ("1", 0)])
+def test_invalid_motor_mapping_precedes_discovery(monkeypatch, right, left) -> None:
+    """无效映射在查找设备前失败，不能探测串口。"""
+    def unexpected(*args, **kwargs):
+        pytest.fail("无效映射仍开始查找串口")
+
+    monkeypatch.setattr("unitree_gripper.serial_session.resolve_serial_ports", unexpected)
+    with pytest.raises(ValueError, match="right_motor_id.*left_motor_id"):
+        SerialGripperSession(right_motor_id=right, left_motor_id=left)
+
+
 def test_second_worker_init_failure_releases_each_port_once(monkeypatch, tmp_path):
     pairs = [_create_pty_pair(), _create_pty_pair()]
     ports = [str(path) for _, _, path in pairs]

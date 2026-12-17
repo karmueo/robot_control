@@ -21,7 +21,11 @@ from unitree_gripper.control import (
     GripperControl,
     is_valid_speed_rad_s,
 )
-from unitree_gripper.serial_session import SerialGripperSession
+from unitree_gripper.serial_session import (
+    DEFAULT_LEFT_MOTOR_ID,
+    DEFAULT_RIGHT_MOTOR_ID,
+    SerialGripperSession,
+)
 
 TARGET_TOPIC = "/motion_control/gripper_target"
 FEEDBACK_TOPIC = "/motion_control/gripper_feedback"
@@ -38,8 +42,16 @@ class Dex1GripperNode(Node):
         self,
         session_factory: Optional[Callable[..., SerialGripperSession]] = None,
         clock: Optional[Callable[[], float]] = None,
-    ):
+    ) -> None:
+        """按启动参数绑定左右电机，只有已探测到的侧别才创建专用话题。"""
         super().__init__("dex1_gripper_node")
+        # 运行时改变映射会使在途命令指向另一台电机，必须重启才能切换。
+        right_motor_id = self.declare_parameter(
+            "right_motor_id", DEFAULT_RIGHT_MOTOR_ID, descriptor=ParameterDescriptor(read_only=True)
+        ).value
+        left_motor_id = self.declare_parameter(
+            "left_motor_id", DEFAULT_LEFT_MOTOR_ID, descriptor=ParameterDescriptor(read_only=True)
+        ).value
         self.declare_parameter("serial_ports", Parameter.Type.STRING_ARRAY)
         self.declare_parameter("network_interface", "")
         self.declare_parameter("cmd_topic_name", "/motion_control/gripper_command")
@@ -115,6 +127,8 @@ class Dex1GripperNode(Node):
         factory = session_factory or SerialGripperSession
         self._session = factory(
             serial_ports=serial_ports,
+            right_motor_id=right_motor_id,
+            left_motor_id=left_motor_id,
             kp=kp,
             kd=kd,
             feedback_timeout_s=self._feedback_timeout_s,
@@ -146,8 +160,10 @@ class Dex1GripperNode(Node):
                 self.create_subscription(Dex1Opening, command, partial(self._on_scoped_command, side), 1)
                 self._side_publishers[side] = self.create_publisher(Dex1Opening, state, 10)
         self._timer = self.create_timer(self._period, self._control_loop)
+        motor_ids = {"left": left_motor_id, "right": right_motor_id}
         assignments = ", ".join(
-            f"{side}={port}" for side, port in sorted(self._session.port_assignments.items())
+            f"{side}={port} (ID {motor_ids[side]})"
+            for side, port in sorted(self._session.port_assignments.items())
         )
         self.get_logger().info(
             f"夹爪串口直控已就绪（{assignments}，初始速度上限 {self._controller.max_speed_rad_s} rad/s），"

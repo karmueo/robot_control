@@ -34,6 +34,8 @@ ros2 launch unitree_gripper gripper.launch.py config_file:=/path/to/gripper.yaml
 
 旧版 `-n` 及 launch 参数 `network_interface` 仅保留用于兼容现有启动脚本，传入时会打印迁移提示并继续按串口配置启动，不再校验或依赖专用 DDS 网卡及 `CYCLONEDDS_HOME`。节点使用 ROS 2 常规中间件通信。
 
+若单个夹爪的电机 ID 为 `1`，要让它使用右侧话题，请在本机 YAML 的 `dex1_gripper_node.ros__parameters` 下同时设置 `right_motor_id: 1` 和 `left_motor_id: 0`，重启后核对日志中的侧别、串口和 ID。两项必须一个为整数 `0`、另一个为整数 `1`，即使只连接一个电机也要保持映射唯一。参数只在启动时读取，不改写电机 ID。只有在线的侧别会建立专用话题，命令和反馈代次均按配置后的侧别处理。
+
 同一台机器同一串口只允许一个直控节点访问。`rm75_dex1.launch.py` 已包含夹爪节点，不要再同时运行 `run_gripper.sh` 或另一个硬件 launch。若曾运行旧厂商服务端 `dex1_1_gripper_server`（含系统自启服务），需先停止该服务再启动；启动检查发现运行中的 `dex1_1_gripper_server` 会报错并列出 PID。
 
 ### 停用旧服务与回退步骤
@@ -47,10 +49,10 @@ ros2 launch unitree_gripper gripper.launch.py config_file:=/path/to/gripper.yaml
 | `/motion_control/gripper_state` | `std_msgs/msg/Float32` | 来自在线电机的实际平均开度 |
 | `/motion_control/gripper_target` | `rm_ros_interfaces/msg/Dex1Opening` | 带反馈代次的目标开度，适用于当前有反馈的在线侧 |
 | `/motion_control/gripper_feedback` | `rm_ros_interfaces/msg/Dex1Opening` | 平均开度和各侧反馈代次 |
-| `/motion_control/left_gripper_command` | `rm_ros_interfaces/msg/Dex1Opening` | 仅控制左侧电机 ID `1` 的目标开度 |
-| `/motion_control/left_gripper_state` | `rm_ros_interfaces/msg/Dex1Opening` | 左侧电机 ID `1` 的实际开度和反馈代次 |
-| `/motion_control/right_gripper_command` | `rm_ros_interfaces/msg/Dex1Opening` | 仅控制右侧电机 ID `0` 的目标开度 |
-| `/motion_control/right_gripper_state` | `rm_ros_interfaces/msg/Dex1Opening` | 右侧电机 ID `0` 的实际开度和反馈代次 |
+| `/motion_control/left_gripper_command` | `rm_ros_interfaces/msg/Dex1Opening` | 仅控制左侧电机（默认 ID `1`）的目标开度 |
+| `/motion_control/left_gripper_state` | `rm_ros_interfaces/msg/Dex1Opening` | 左侧电机（默认 ID `1`）的实际开度和反馈代次 |
+| `/motion_control/right_gripper_command` | `rm_ros_interfaces/msg/Dex1Opening` | 仅控制右侧电机（默认 ID `0`）的目标开度 |
+| `/motion_control/right_gripper_state` | `rm_ros_interfaces/msg/Dex1Opening` | 右侧电机（默认 ID `0`）的实际开度和反馈代次 |
 
 节点以 50 Hz 计算限速轨迹，串口工作线程以 2 ms 为目标周期与电机通信。每侧专用话题仅在探测到对应电机时建立。`Dex1Opening` 目标须带上对应反馈话题的两个反馈代次，`0` 表示该侧不参与。每侧收到合法目标且有新鲜反馈后，从实测位置开始运动。反馈异常、反馈超时或控制目标刷新超时时，该侧丢弃目标并更换代次。恢复后须用最新反馈代次重新发送目标。全部失联时停止发布开度。退出或收到 `SIGINT`/`SIGTERM` 时，节点对已进入位置控制的电机尝试制动后释放串口。
 

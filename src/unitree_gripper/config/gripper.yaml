@@ -1,6 +1,9 @@
 dex1_gripper_node:
   ros__parameters:
     serial_ports: []
+    # 左右侧使用不同的电机 ID（0、1）。对调这两项后重启驱动即可交换侧别。
+    right_motor_id: 0
+    left_motor_id: 1
     enable_legacy_command: false
     cmd_topic_name: /motion_control/gripper_command
     state_topic_name: /motion_control/gripper_state

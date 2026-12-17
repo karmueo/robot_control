@@ -118,18 +118,22 @@ def _get_speed_param(caller_node: Node, target_nodes):
     return future.result().values[0].double_value
 
 
-def test_dual_side_topics_disconnect_recovery_and_resync(tmp_path):
-    """验证首条命令前静止、实测起始、双侧平均、单侧/全部失联停发及恢复重新同步。"""
+@pytest.mark.parametrize("right_id", [0, 1], ids=["default", "swapped"])
+def test_dual_side_topics_disconnect_recovery_and_resync(tmp_path: Path, right_id: int) -> None:
+    """验证两种 ID 映射下的命令路由、实测开度、单侧失联及恢复后的代次隔离。"""
     m_fd, s_fd, pty_path = _create_pty()
     left_q = ratio_to_rad(0.2, 0.02, 5.0)
     right_q = ratio_to_rad(0.6, 0.02, 5.0)
-    left_motor = SimMotor(1, left_q)
-    right_motor = SimMotor(0, right_q)
-    transport = SimBusTransport(pty_path, {0: right_motor, 1: left_motor})
+    left_id = 1 - right_id
+    left_motor = SimMotor(left_id, left_q)
+    right_motor = SimMotor(right_id, right_q)
+    transport = SimBusTransport(pty_path, {right_id: right_motor, left_id: left_motor})
 
     def session_factory(**kwargs):
         return SerialGripperSession(
             serial_ports=[pty_path],
+            right_motor_id=kwargs["right_motor_id"],
+            left_motor_id=kwargs["left_motor_id"],
             kp=kwargs["kp"],
             kd=kwargs["kd"],
             feedback_timeout_s=0.12,
@@ -139,7 +143,8 @@ def test_dual_side_topics_disconnect_recovery_and_resync(tmp_path):
             wake_sleep_us=0,
         )
 
-    rclpy.init(domain_id=214)
+    args = ["--ros-args", "-p", "right_motor_id:=1", "-p", "left_motor_id:=0"] if right_id else []
+    rclpy.init(args=args, domain_id=214)
     bridge = None
     probe = None
     try:
@@ -172,7 +177,7 @@ def test_dual_side_topics_disconnect_recovery_and_resync(tmp_path):
         previous_right_epoch = right_states[-1].right_feedback_epoch
         right_pub.publish(Dex1Opening(opening=0.75, right_feedback_epoch=previous_right_epoch))
         assert _spin_until([bridge, probe], lambda: right_states[-1].opening > 0.61)
-        assert not [r for r in transport.records if r[0] == 1 and r[1] == 1 and r[3] > 0.0]
+        assert not [r for r in transport.records if r[0] == left_id and r[1] == 1 and r[3] > 0.0]
 
         left_pub.publish(Dex1Opening(opening=0.4, left_feedback_epoch=left_states[-1].left_feedback_epoch))
         assert _spin_until([bridge, probe], lambda: left_states[-1].opening > 0.21)
@@ -187,7 +192,7 @@ def test_dual_side_topics_disconnect_recovery_and_resync(tmp_path):
             lambda: bridge._controller.targets == pytest.approx({"left": 0.8, "right": 0.8}),
         )
         first_left_foc = next(
-            r for r in transport.records if r[0] == 1 and r[1] == 1 and r[3] > 0.0
+            r for r in transport.records if r[0] == left_id and r[1] == 1 and r[3] > 0.0
         )
         assert first_left_foc[2] == pytest.approx(left_q * 25.0, abs=1e-3)
 
@@ -213,7 +218,7 @@ def test_dual_side_topics_disconnect_recovery_and_resync(tmp_path):
             and abs(states[-1] - ((left_motor.rotor_q / 25.0 - 0.02) / (5.0 - 0.02))) < 0.05,
             timeout_s=1.0,
         )
-        assert not [r for r in transport.records[right_foc_mark:] if r[0] == 0 and r[1] == 1]
+        assert not [r for r in transport.records[right_foc_mark:] if r[0] == right_id and r[1] == 1]
         right_pub.publish(Dex1Opening(opening=1.0, right_feedback_epoch=previous_right_epoch))
         for _ in range(5):
             rclpy.spin_once(bridge, timeout_sec=0.02)
@@ -252,11 +257,11 @@ def test_dual_side_topics_disconnect_recovery_and_resync(tmp_path):
         right_pub.publish(Dex1Opening(opening=1.0, right_feedback_epoch=previous_right_epoch))
         for _ in range(8):
             rclpy.spin_once(bridge, timeout_sec=0.02)
-        assert not [r for r in transport.records[right_foc_mark:] if r[0] == 0 and r[1] == 1 and r[3] > 0.0]
+        assert not [r for r in transport.records[right_foc_mark:] if r[0] == right_id and r[1] == 1 and r[3] > 0.0]
         right_pub.publish(Dex1Opening(opening=1.0, right_feedback_epoch=recovered_epoch))
         assert _spin_until(
             [bridge, probe],
-            lambda: any(r[0] == 0 and r[1] == 1 and r[3] > 0.0 for r in transport.records[right_foc_mark:]),
+            lambda: any(r[0] == right_id and r[1] == 1 and r[3] > 0.0 for r in transport.records[right_foc_mark:]),
         )
 
         # 暂停 ROS 回调，让串口线程独立完成目标超时和制动。
@@ -273,7 +278,7 @@ def test_dual_side_topics_disconnect_recovery_and_resync(tmp_path):
             lambda: right_states and right_states[-1].right_feedback_epoch != recovered_epoch,
         )
         assert "right" not in bridge._controller.targets
-        assert not any(r[0] == 0 and r[1] == 1 for r in transport.records[mark:])
+        assert not any(r[0] == right_id and r[1] == 1 for r in transport.records[mark:])
     finally:
         if probe is not None:
             probe.destroy_node()
@@ -415,8 +420,8 @@ def test_deprecated_network_interface_parameter_warns_and_runs(tmp_path):
 
 
 @pytest.mark.parametrize("explicit_port", [False, True], ids=["auto", "explicit"])
-def test_yaml_serial_ports_reach_session(tmp_path, explicit_port):
-    """默认配置和指定串口的 YAML 均能启动并将端口列表传入会话。"""
+def test_yaml_serial_ports_reach_session(tmp_path: Path, explicit_port: bool) -> None:
+    """验证单个 ID 1 电机按默认和本机 YAML 注册不同的侧别，启动后禁止改绑。"""
     m_fd, s_fd, pty_path = _create_pty()
     motor = SimMotor(1, output_q=0.5)
     transport = SimBusTransport(pty_path, {1: motor})
@@ -426,15 +431,15 @@ def test_yaml_serial_ports_reach_session(tmp_path, explicit_port):
         yaml_path = tmp_path / "gripper.yaml"
         yaml_path.write_text(
             f"dex1_gripper_node:\n  ros__parameters:\n    serial_ports: [{pty_path}]\n"
+            "    right_motor_id: 1\n    left_motor_id: 0\n"
         )
     captured = {}
 
     def session_factory(**kwargs):
-        captured["serial_ports"] = kwargs["serial_ports"]
+        captured["serial_ports"] = kwargs.pop("serial_ports")
         return SerialGripperSession(
             serial_ports=[pty_path],
-            kp=kwargs["kp"],
-            kd=kwargs["kd"],
+            **kwargs,
             proc_root=tmp_path / "proc",
             transport_factory=lambda _p: transport,
             wake_sleep_us=0,
@@ -445,6 +450,12 @@ def test_yaml_serial_ports_reach_session(tmp_path, explicit_port):
     try:
         bridge = gripper_node.Dex1GripperNode(session_factory=session_factory)
         assert captured["serial_ports"] == expected_ports
+        side = "right" if explicit_port else "left"
+        assert bridge._session.port_assignments == {side: pty_path}
+        assert set(bridge._side_publishers) == {side}
+        assert set(bridge._session.read_feedback()[0]) == {side}
+        for name in ("right_motor_id", "left_motor_id"):
+            assert bridge.describe_parameter(name).read_only
     finally:
         if bridge is not None:
             bridge.destroy_node()
