@@ -8,8 +8,11 @@
 #include <cerrno>
 #include <cmath>
 #include <fcntl.h>
+#include <iostream>
 #include <memory>
+#include <mutex>
 #include <new>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <sys/file.h>
@@ -774,6 +777,63 @@ PyObject* py_release_port_lock(PyObject*, PyObject* args) {
     Py_RETURN_NONE;
 }
 
+// SDK 没有日志回调。模块初始化时安装一次转发器，探测期间不再切换全局 rdbuf。
+// 不设置 put area，确保单字符和整段写入都按调用线程选择目标。
+thread_local std::streambuf* probe_buffer = nullptr;
+
+class SdkOutputRouter final : public std::streambuf {
+public:
+    SdkOutputRouter() : original_(std::cout.rdbuf()) { std::cout.rdbuf(this); }
+    ~SdkOutputRouter() override {
+        if (std::cout.rdbuf() == this) {
+            std::cout.rdbuf(original_);
+        }
+    }
+
+private:
+    std::streambuf* target() const { return probe_buffer ? probe_buffer : original_; }
+
+    int_type overflow(int_type ch) override {
+        if (traits_type::eq_int_type(ch, traits_type::eof())) {
+            return traits_type::not_eof(ch);
+        }
+        return target()->sputc(traits_type::to_char_type(ch));
+    }
+
+    std::streamsize xsputn(const char* text, std::streamsize size) override {
+        return target()->sputn(text, size);
+    }
+
+    int sync() override { return target()->pubsync(); }
+
+    std::streambuf* original_;
+};
+
+class ProbeOutput {
+public:
+    ProbeOutput() : previous_(probe_buffer) { probe_buffer = buffer_.rdbuf(); }
+    ~ProbeOutput() { probe_buffer = previous_; }
+    ProbeOutput(const ProbeOutput&) = delete;
+    ProbeOutput& operator=(const ProbeOutput&) = delete;
+
+    void replay(int motor_id) {
+        probe_buffer = previous_;
+        const std::string no_reply =
+            "[WARNING] motor id=" + std::to_string(motor_id) + " does not reply";
+        std::string line;
+        while (std::getline(buffer_, line)) {
+            if (line != "[WARNING] SerialPort::recv, unblock version, wait time out" &&
+                line != no_reply) {
+                std::cout << line << std::endl;
+            }
+        }
+    }
+
+private:
+    std::stringstream buffer_;
+    std::streambuf* previous_;
+};
+
 PyObject* py_probe_motor(PyObject*, PyObject* args, PyObject* kwds) {
     static char* kwlist[] = {
         const_cast<char*>("transport"),
@@ -794,7 +854,9 @@ PyObject* py_probe_motor(PyObject*, PyObject* args, PyObject* kwds) {
         const bool release_gil = PyObject_TypeCheck(transport_obj, &PySdkTransportType) != 0;
         if (release_gil) {
             ScopedGilRelease release;
+            ProbeOutput output;
             result = unitree_gripper::probe_motor_on_transport(*t, motor_id, wake_sleep_us);
+            output.replay(motor_id);
         } else {
             result = unitree_gripper::probe_motor_on_transport(*t, motor_id, wake_sleep_us);
         }
@@ -867,5 +929,6 @@ PyMODINIT_FUNC PyInit__motor_sdk(void) {
         Py_DECREF(module);
         return nullptr;
     }
+    static SdkOutputRouter output_router;
     return module;
 }
