@@ -12,7 +12,7 @@ from launch.actions import (
 from launch.conditions import IfCondition
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration
-from launch_ros.actions import SetParameter
+from launch_ros.actions import Node, SetParameter
 
 
 class _CameraLoader(yaml.SafeLoader):
@@ -81,9 +81,9 @@ def _camera_instances(config):
 
 
 def _camera_actions(context):
-    """先校验全部相机，再为每个实例创建独立的启动作用域。"""
+    """先校验全部相机，再为每个实例创建独立的启动作用域和对应的节点名。"""
     if not IfCondition(LaunchConfiguration("enable_usb_camera")).evaluate(context):
-        return []
+        return [], []
     legacy = LaunchConfiguration("camera_config").perform(context)
     manifest = LaunchConfiguration("cameras_config").perform(context)
     if legacy and manifest:
@@ -101,18 +101,20 @@ def _camera_actions(context):
 
     launch_file = str(share / "launch/usb_camera.launch.py")
     actions = []
+    nodes = []
     for arguments in instances:
         camera = IncludeLaunchDescription(
             PythonLaunchDescriptionSource(launch_file),
             launch_arguments={"config": str(config), **arguments}.items(),
         )
         actions.append(GroupAction([camera]))
-    return actions
+        nodes.append(f"{arguments['namespace']}/usb_camera_node")
+    return actions, nodes
 
 
 def _launch_devices(context, driver_share, gripper_share):
     """先校验相机清单，再加载各设备的启动文件。"""
-    camera_actions = _camera_actions(context)
+    camera_actions, camera_nodes = _camera_actions(context)
     return [
         GroupAction([
             SetParameter(name="enable_robot_control_services", value=True),
@@ -128,6 +130,8 @@ def _launch_devices(context, driver_share, gripper_share):
                 "network_interface": LaunchConfiguration("gripper_network_interface"),
             }.items()),
         *camera_actions,
+        Node(package="robot_control_bringup", executable="interface_summary.py",
+             arguments=["/rm_driver", "/dex1_gripper_node", *camera_nodes], output="screen"),
     ]
 
 

@@ -120,7 +120,7 @@ def test_hardware_launch_forwards_default_and_explicit_gripper_config(monkeypatc
         flag = "enable_robot_control_services:=true"
         assert flag in [arg.lower() for arg in by_exe_default["rm_driver"]]
         assert flag not in [arg.lower() for arg in by_exe_default["gripper_node"]]
-        assert set(by_exe_default) == {"rm_driver", "gripper_node"}
+        assert set(by_exe_default) == {"rm_driver", "gripper_node", "interface_summary.py"}
         assert by_exe_default["rm_driver"][
             by_exe_default["rm_driver"].index("--params-file") + 1
         ] == str(arm_cfg)
@@ -189,11 +189,16 @@ def test_hardware_launch_selects_usb_camera(
         gripper_config_file=gripper_config, **launch_configs,
     )
     executables = [Path(command[0]).name for command in commands]
-    expected = ["rm_driver", "gripper_node"]
+    expected = ["rm_driver", "gripper_node", "interface_summary.py"]
     namespaces = []
     if enable_camera == "true":
         namespaces = ["/usb_camera"] if explicit_config else ["/usb_camera/wrist", "/usb_camera/fixed"]
         expected.extend(["usb_camera_node"] * len(namespaces))
+    summary = commands[executables.index("interface_summary.py")]
+    assert summary[1:3] == ["/rm_driver", "/dex1_gripper_node"]
+    assert [arg for arg in summary if arg.startswith("/usb_camera/")] == [
+        f"{namespace}/usb_camera_node" for namespace in namespaces
+    ]
     assert sorted(executables) == sorted(expected)
     assert fence_by_executable == {
         executable: "true" if executable == "rm_driver" else None for executable in expected
@@ -342,3 +347,29 @@ def test_standalone_camera_defaults(monkeypatch):
     command, = collect_device_commands(monkeypatch, launch_file=share / "launch/usb_camera.launch.py")
     assert "__ns:=/usb_camera" in command
     assert command[command.index("--params-file") + 1] == str(share / "config/usb_camera.yaml")
+
+
+def test_summary_uses_discovered_interfaces_only():
+    summary = runpy.run_path(str(LAUNCH_FILE.parents[1] / "scripts/interface_summary.py"))
+
+    class Graph:
+        def get_node_names_and_namespaces(self):
+            return [("usb_camera_node", "/usb_camera/wrist"), ("other", "/")]
+
+        def get_publisher_names_and_types_by_node(self, name, namespace):
+            assert (name, namespace) == ("usb_camera_node", "/usb_camera/wrist")
+            return [("/rosout", ["rcl_interfaces/msg/Log"]),
+                    ("/parameter_events", ["rcl_interfaces/msg/ParameterEvent"]),
+                    ("/custom/image", ["sensor_msgs/msg/CompressedImage"])]
+
+        def get_service_names_and_types_by_node(self, name, namespace):
+            return [("/custom/reset", ["std_srvs/srv/Trigger"]),
+                    ("/get_parameters", ["rcl_interfaces/srv/GetParameters"])]
+
+    devices = ["/usb_camera/wrist/usb_camera_node", "/rm_driver"]
+    output = summary["format_summary"](devices, summary["snapshot"](Graph(), devices))
+    assert "发布话题 (1)" in output and "提供服务 (1)" in output
+    assert "/custom/image  [sensor_msgs/msg/CompressedImage]" in output
+    assert "/custom/reset  [std_srvs/srv/Trigger]" in output
+    assert "[/rm_driver]\n  未发现节点" in output
+    assert "rcl_interfaces" not in output
